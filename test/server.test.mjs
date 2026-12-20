@@ -20,6 +20,7 @@ async function start(overrides = {}) {
     slackUrl: '',
     teamsUrl: '',
     maxDays: 180,
+    adminToken: 'adm',
     log: () => {},
     fetchImpl: async () => ({ ok: true, status: 200 }),
     ...overrides,
@@ -63,6 +64,11 @@ async function stop(server) {
   if (server) await server.stop();
 }
 
+// Read APIs are admin-guarded; tests fetch them with the admin token on.
+const ADMIN = { authorization: 'Bearer adm' };
+const get = (base, path, opts = {}) =>
+  fetch(base + path, { ...opts, headers: { ...ADMIN, ...opts.headers } });
+
 // --- ingest ----------------------------------------------------------------
 
 test('accepts a batch of events and reports counts', async () => {
@@ -73,7 +79,7 @@ test('accepts a batch of events and reports counts', async () => {
     const body = await res.json();
     assert.deepEqual(body, { accepted: 3, duplicates: 0, invalid: 0, errors: [] });
 
-    const stats = await (await fetch(`${base}/api/stats`)).json();
+    const stats = await (await get(base, `/api/stats`)).json();
     assert.equal(stats.totals.events, 3);
   } finally {
     await stop(server);
@@ -98,7 +104,7 @@ test('counts duplicate eventIds as duplicates, not double-stored', async () => {
     const once = await (await post(base, '/events', envelope([twin, twin]))).json();
     assert.deepEqual({ accepted: once.accepted, duplicates: once.duplicates }, { accepted: 1, duplicates: 1 });
 
-    const rows = await (await fetch(`${base}/api/events`)).json();
+    const rows = await (await get(base, `/api/events`)).json();
     assert.equal(rows.length, 2, 'exactly one row per distinct eventId');
   } finally {
     await stop(server);
@@ -127,7 +133,7 @@ test('rejects invalid events with reasons and still accepts the valid ones', asy
     assert.ok(body.errors.some((e) => /eventId/.test(e.error)));
     assert.ok(body.errors.some((e) => /classes/.test(e.error)));
 
-    const stats = await (await fetch(`${base}/api/stats`)).json();
+    const stats = await (await get(base, `/api/stats`)).json();
     assert.equal(stats.totals.events, 1, 'only the valid event is stored');
     assert.equal(stats.ingest.invalidEvents, 3, 'rejections are counted, not just dropped');
   } finally {
@@ -152,7 +158,7 @@ test('tolerates a single bare event object without the envelope', async () => {
   try {
     const body = await (await post(base, '/events', makeEvent())).json();
     assert.equal(body.accepted, 1);
-    const rows = await (await fetch(`${base}/api/events`)).json();
+    const rows = await (await get(base, `/api/events`)).json();
     assert.equal(rows.length, 1);
     assert.equal(rows[0].site, 'chatgpt.com');
   } finally {
@@ -224,7 +230,7 @@ test('aggregates stats correctly for a crafted mix', async () => {
       }),
     ]));
 
-    const stats = await (await fetch(`${base}/api/stats?days=7`)).json();
+    const stats = await (await get(base, `/api/stats?days=7`)).json();
     assert.deepEqual(stats.totals, { events: 4, blocked: 2, devices: 3 });
     assert.deepEqual(stats.last24h, { events: 2, blocked: 1 }, '48h-old events stay out of the 24h window');
     assert.deepEqual(stats.last7d, { events: 4, blocked: 2, devices: 3 });
@@ -260,22 +266,22 @@ test('filters /api/events by action, type and flagged', async () => {
       makeEvent({ action: 'audited' }),
     ]));
 
-    const blocked = await (await fetch(`${base}/api/events?action=blocked`)).json();
+    const blocked = await (await get(base, `/api/events?action=blocked`)).json();
     assert.equal(blocked.length, 1);
     assert.equal(blocked[0].action, 'blocked');
 
-    const exceptions = await (await fetch(`${base}/api/events?type=exception-request`)).json();
+    const exceptions = await (await get(base, `/api/events?type=exception-request`)).json();
     assert.equal(exceptions.length, 1);
     assert.equal(exceptions[0].relatedEventId, 'abc');
 
-    const flagged = await (await fetch(`${base}/api/events?flagged=1`)).json();
+    const flagged = await (await get(base, `/api/events?flagged=1`)).json();
     assert.deepEqual(
       flagged.map((e) => e.type).sort(),
       ['exception-request', 'paste'],
       'flagged = blocked or exception-request, newest first'
     );
 
-    assert.equal((await fetch(`${base}/api/events?action=nope`)).status, 400);
+    assert.equal((await get(base, `/api/events?action=nope`)).status, 400);
   } finally {
     await stop(server);
   }
@@ -292,7 +298,7 @@ test('exports CSV with a header and one row per event', async () => {
       makeEvent({ ts: new Date(now).toISOString(), classes: { aadhaar: 2, pan: 1 } }),
       makeEvent({ ts: new Date(now - 1000).toISOString(), site: 'gemini.google.com', classes: {} }),
     ]));
-    const res = await fetch(`${base}/api/events.csv`);
+    const res = await get(base, `/api/events.csv`);
     assert.equal(res.status, 200);
     assert.match(res.headers.get('content-type') || '', /text\/csv/);
     const csv = await res.text();
@@ -321,19 +327,21 @@ test('maps events to OCSF findings with severity and epoch-ms time', async () =>
       makeEvent({ ts, action: 'warned' }),
     ]));
 
-    const findings = await (await fetch(`${base}/api/ocsf?days=30`)).json();
+    const findings = await (await get(base, `/api/ocsf?days=30`)).json();
     assert.equal(findings.length, 4);
 
     for (const f of findings) {
-      assert.equal(f.class_uid, 2017);
-      assert.equal(f.class_name, 'Data Loss Prevention');
-      assert.equal(f.activity_id, 2);
-      assert.equal(f.activity_name, 'Report');
-      assert.equal(f.type_uid, 201702);
+      assert.equal(f.class_uid, 2006, 'Data Security Finding (not 2017 DLP)');
+      assert.equal(f.class_name, 'Data Security Finding');
+      assert.equal(f.category_uid, 2, 'Findings category');
+      assert.equal(f.activity_id, 1);
+      assert.equal(f.activity_name, 'Create');
+      assert.equal(f.type_uid, 200601);
       assert.equal(f.time, Date.parse(ts), 'epoch milliseconds');
       assert.equal(f.metadata.product.name, 'Shadow AI Monitor');
       assert.equal(f.metadata.product.version, '0.4.0');
       assert.match(f.metadata.uid, /^[0-9a-f-]{36}$/);
+      assert.equal(f.finding_info.uid, f.metadata.uid, 'finding_info carries the dedupe key');
       assert.equal(f.resources[0].name, 'chatgpt.com');
     }
     const severity = (action) => findings.find((f) => f.message.startsWith(action)).severity_id;
@@ -394,23 +402,34 @@ test('notifies webhooks only for blocked events and only when configured', async
 
 // --- retention ---------------------------------------------------------------
 
-test('retention sweep deletes events older than the window', async () => {
+test('retention sweep deletes rows by received_at, not by the reporter ts', async () => {
   const { server, base } = await start({ maxDays: 1 });
   try {
     const old = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
-    await post(base, '/events', envelope([
-      makeEvent({ ts: old }),
-      makeEvent({ eventId: randomUUID() }),
-    ]));
-    let stats = await (await fetch(`${base}/api/stats`)).json();
+    // A row *received* three days ago must expire...
+    const staleEvent = {
+      eventId: randomUUID(),
+      schemaVersion: 1,
+      ts: new Date().toISOString(), // a fresh ts does not save it
+      site: 'chatgpt.com',
+      app: 'ChatGPT',
+      type: 'paste',
+      action: 'audited',
+      classes: {},
+      totalIdentifiers: 0,
+      bytes: 0,
+      agentVersion: 'test',
+    };
+    server.store.insertEvents([staleEvent], old);
+    // ...and an old *reporter* ts received today must not expire early.
+    await post(base, '/events', envelope([makeEvent({ ts: old })]));
+
+    let stats = await (await get(base, `/api/stats`)).json();
     assert.equal(stats.totals.events, 2);
 
     server.sweepRetentionNow();
-    stats = await (await fetch(`${base}/api/stats`)).json();
-    assert.equal(stats.totals.events, 1, 'the 3-day-old event is gone');
-    const rows = await (await fetch(`${base}/api/events`)).json();
-    assert.equal(rows.length, 1);
-    assert.notEqual(rows[0].ts, old);
+    stats = await (await get(base, `/api/stats`)).json();
+    assert.equal(stats.totals.events, 1, 'the 3-day-old received row is gone; the stale-ts row is not');
   } finally {
     await stop(server);
   }
@@ -436,7 +455,157 @@ test('serves the dashboard, health, and 404s anything else', async () => {
 
     assert.equal((await fetch(`${base}/nope`)).status, 404);
     assert.equal((await fetch(`${base}/../etc/passwd`)).status, 404);
-    assert.equal((await fetch(`${base}/api/stats`, { method: 'POST' })).status, 405);
+    assert.equal((await get(base, `/api/stats`, { method: 'POST' })).status, 405);
+  } finally {
+    await stop(server);
+  }
+});
+
+// --- CORS ---------------------------------------------------------------------
+
+test('answers a CORS preflight without auth', async () => {
+  const { server, base } = await start({ token: 's3cret' });
+  try {
+    const res = await fetch(base + '/events', { method: 'OPTIONS' });
+    assert.equal(res.status, 204);
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+    const allow = (res.headers.get('access-control-allow-headers') || '').toLowerCase();
+    assert.ok(allow.includes('authorization'), 'the preflight must allow the Authorization header');
+    assert.ok(allow.includes('content-type'), 'the preflight must allow the content-type header');
+  } finally {
+    await stop(server);
+  }
+});
+
+// --- read auth ----------------------------------------------------------------
+
+test('read APIs fail closed without an admin token and 401 on a wrong one', async () => {
+  const closed = await start({ adminToken: '' });
+  try {
+    const res = await fetch(`${closed.base}/api/stats`);
+    assert.equal(res.status, 403, 'no admin token configured: no reads');
+  } finally {
+    await stop(closed.server);
+  }
+
+  const guarded = await start({ adminToken: 'adm' });
+  try {
+    assert.equal((await fetch(`${guarded.base}/api/stats`)).status, 401);
+    assert.equal(
+      (await fetch(`${guarded.base}/api/stats`, { headers: { authorization: 'Bearer wrong' } })).status,
+      401
+    );
+    assert.equal((await get(guarded.base, '/api/stats')).status, 200);
+  } finally {
+    await stop(guarded.server);
+  }
+});
+
+// --- token rotation -------------------------------------------------------------
+
+test('ingest accepts the previous token during rotation', async () => {
+  const { server, base } = await start({ token: 'new-token', previousToken: 'old-token' });
+  try {
+    const prev = await post(base, '/events', envelope([makeEvent()]), {
+      authorization: 'Bearer old-token',
+    });
+    assert.equal(prev.status, 200, 'devices still on the old token keep reporting');
+    assert.equal((await prev.json()).accepted, 1);
+
+    const next = await post(base, '/events', envelope([makeEvent()]), {
+      authorization: 'Bearer new-token',
+    });
+    assert.equal(next.status, 200);
+
+    const other = await post(base, '/events', envelope([makeEvent()]), {
+      authorization: 'Bearer something-else',
+    });
+    assert.equal(other.status, 401);
+  } finally {
+    await stop(server);
+  }
+});
+
+// --- input hardening -------------------------------------------------------------
+
+test('rejects non-hostname sites and non-class-name class keys', async () => {
+  const { server, base } = await start();
+  try {
+    const body = await post(base, '/events', envelope([
+      makeEvent(), // control
+      makeEvent({ site: '<!channel>' }), // a Slack ping in an alert
+      makeEvent({ site: 'not a host' }), // free text
+      makeEvent({ classes: { '<b>x': 1 } }), // HTML-ish class key
+    ])).then((r) => r.json());
+    assert.equal(body.accepted, 1);
+    assert.equal(body.invalid, 3);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a far-future ts is clamped to receive time', async () => {
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope([makeEvent({ ts: '2999-01-01T00:00:00Z' })]));
+    const rows = await get(base, '/api/events').then((r) => r.json());
+    const age = Math.abs(Date.parse(rows[0].ts) - Date.now());
+    assert.ok(age < 60000, `expected receive time, got ${rows[0].ts}`);
+  } finally {
+    await stop(server);
+  }
+});
+
+
+// --- incremental cursor -------------------------------------------------------
+
+test('received_after returns only events that arrived after it', async () => {
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope([makeEvent()]));
+    const first = await get(base, '/api/events').then((r) => r.json());
+    assert.equal(first.length, 1);
+    const receivedAt = first[0].receivedAt;
+    assert.ok(receivedAt, 'rows expose receivedAt');
+
+    // strictly-after: the same instant yields nothing new...
+    const again = await get(base, `/api/events?received_after=${encodeURIComponent(receivedAt)}`)
+      .then((r) => r.json());
+    assert.equal(again.length, 0);
+
+    // ...an older cursor yields the event...
+    const older = await get(base, '/api/events?received_after=2000-01-01T00:00:00Z')
+      .then((r) => r.json());
+    assert.equal(older.length, 1);
+
+    // ...garbage is a 400, and the cursor also filters csv and ocsf exports.
+    assert.equal((await get(base, '/api/events?received_after=nonsense')).status, 400);
+    const csv = await get(base, '/api/events.csv?received_after=2000-01-01T00:00:00Z').then((r) => r.text());
+    assert.equal(csv.trimEnd().split('\r\n').length - 1, 1, 'one data row');
+    const ocsf = await get(base, '/api/ocsf?received_after=2000-01-01T00:00:00Z').then((r) => r.json());
+    assert.equal(ocsf.length, 1);
+    // The days window (on the reporter ts) still applies on top of the
+    // cursor: a 5-day-old event is inside days=30 but not days=1.
+    const oldTs = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
+    await post(base, '/events', envelope([makeEvent({ eventId: 'old-1', ts: oldTs })]));
+    const wide = await get(base, '/api/ocsf?received_after=2000-01-01T00:00:00Z&days=30').then((r) => r.json());
+    assert.equal(wide.length, 2);
+    const narrow = await get(base, '/api/ocsf?received_after=2000-01-01T00:00:00Z&days=1').then((r) => r.json());
+    assert.equal(narrow.length, 1, 'days window excludes the 30-day-old event');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('CSV neutralizes spreadsheet formula injection', async () => {
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope([
+      makeEvent({ relatedEventId: '=cmd', type: 'exception-request', action: 'allowed' }),
+    ]));
+    const csv = await get(base, '/api/events.csv').then((r) => r.text());
+    const row = csv.trimEnd().split('\r\n')[1];
+    assert.ok(row.includes(",'=cmd"), `related_event_id must be neutralized, got: ${row}`);
   } finally {
     await stop(server);
   }

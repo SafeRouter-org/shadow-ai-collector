@@ -24,8 +24,22 @@ function fmtTime(iso) {
   return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString();
 }
 
-async function fetchJson(url) {
-  const res = await fetch(url);
+// Reads are guarded by SAM_ADMIN_TOKEN; the browser holds the token in
+// sessionStorage for the session only and is asked for it on demand.
+function authHeaders() {
+  const t = sessionStorage.getItem('samAdminToken');
+  return t ? { authorization: `Bearer ${t}` } : {};
+}
+
+async function fetchJson(url, retried = false) {
+  const res = await fetch(url, { headers: authHeaders() });
+  if ((res.status === 401 || res.status === 403) && !retried) {
+    const token = window.prompt('This collector requires an admin token for reads:');
+    if (token !== null) {
+      sessionStorage.setItem('samAdminToken', token);
+      return fetchJson(url, true);
+    }
+  }
   if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
   return res.json();
 }
@@ -64,12 +78,18 @@ function renderByClass(rows) {
 
 function renderFlagged(events) {
   $('#flagged').innerHTML = events.length
-    ? events.map((e) =>
-        `<tr><td>${esc(fmtTime(e.ts))}</td><td>${esc(e.site)}</td><td>${esc(e.type)}</td>` +
+    ? events.map((e) => {
+        // Who raised it (managed-policy subject) and which event a request
+        // contests — without these two, exception requests cannot be triaged.
+        const subject = e.subject ? (e.subject.email || e.subject.user) : null;
+        return `<tr><td>${esc(fmtTime(e.ts))}</td><td>${esc(e.site)}</td><td>${esc(e.type)}</td>` +
         `<td><span class="pill ${esc(e.action)}">${esc(e.action)}</span></td>` +
-        `<td>${esc(classSummary(e))}</td><td>${esc(e.app || '—')}</td></tr>`)
+        `<td>${esc(classSummary(e))}</td><td>${esc(e.app || '—')}</td>` +
+        `<td>${esc(subject || '—')}</td>` +
+        `<td class="mono">${esc(e.relatedEventId || '—')}</td></tr>`;
+      })
         .join('')
-    : emptyRow(6, 'Nothing blocked and no exception requests. Quiet is good.');
+    : emptyRow(8, 'Nothing blocked and no exception requests. Quiet is good.');
 }
 
 // "3 (aadhaar×2, pan×1)" — counts only, matching what the event carries.

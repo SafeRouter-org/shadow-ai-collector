@@ -5,13 +5,15 @@
 FROM node:22-slim
 
 WORKDIR /app
-COPY package.json server.js store.js validate.js ocsf.js alerts.js ./
+# One glob for all modules so adding a file does not silently break the build.
+COPY package.json *.js ./
 COPY public ./public
 
 # The SQLite file lives on a volume so events survive container upgrades.
 ENV NODE_ENV=production \
     SAM_DB=/data/collector.db \
-    SAM_PORT=8787
+    SAM_PORT=8787 \
+    SAM_HOST=0.0.0.0
 RUN mkdir -p /data && chown node:node /data
 VOLUME /data
 

@@ -29,8 +29,10 @@ info:
       dead-letter, so permanent rejection must mean permanently invalid
       input.
     - **ts coercion.** A missing or unparseable `ts` becomes the
-      collector's receive time; the event is kept, not dropped for clock
-      skew.
+      collector's receive time, and a `ts` further than a small skew
+      tolerance in the future is clamped to it; the event is kept, not
+      dropped for clock skew. (An unclamped future ts would never age out
+      of windows or retention.)
     - **Caps.** 1 MiB body ceiling (413 beyond); per-field caps per
       event-envelope.schema.json; oversized identifier ids are rejected
       rather than truncated (a truncated id silently breaks dedupe).
@@ -83,6 +85,30 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /events:
+    options:
+      summary: CORS preflight
+      description: |
+        Agents run in browsers without host permissions for the collector,
+        so their `POST /events` (which carries `Authorization` and
+        `content-type` headers) is preflighted. Collectors MUST answer the
+        preflight before any auth check — browsers send no `Authorization`
+        on it — with 204 (or 200) and the CORS headers below. The response
+        has no body.
+      responses:
+        '204':
+          description: Preflight answered.
+          headers:
+            access-control-allow-origin:
+              schema: { type: string }
+              description: The collector answers `*`; the bearer token is the credential.
+            access-control-allow-methods:
+              schema: { type: string }
+              description: 'GET, POST, OPTIONS'
+            access-control-allow-headers:
+              schema: { type: string }
+              description: Must include `authorization` and `content-type`.
+
   /health:
     get:
       summary: Liveness

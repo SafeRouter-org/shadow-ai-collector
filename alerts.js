@@ -67,7 +67,13 @@ function summarize(blocked) {
   }
   const sitesPart = topList(sites);
   const classesPart = classes.size ? ` · top classes: ${topList(classes)}` : '';
-  return `Shadow AI Monitor: ${blocked.length} blocked event(s) · sites: ${sitesPart}${classesPart}`;
+  // Escape Slack's markup entities: a stray "<!channel>" in reported data
+  // would otherwise ping the whole channel, and "&" could start an entity.
+  // (Site and class validation already make this unlikely; defense in depth.)
+  return `Shadow AI Monitor: ${blocked.length} blocked event(s) · sites: ${sitesPart}${classesPart}`
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;');
 }
 
 // Sort by count desc then name asc: deterministic, and the noisiest site

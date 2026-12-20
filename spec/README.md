@@ -24,6 +24,11 @@ implementation "owns" the semantics.
   with 4xx (except 408/429) is dead-lettered by the agent, so permanent
   rejection must mean *permanently invalid input*, never a transient
   server mood.
+- **CORS preflight** — agents run in browsers without host permissions
+  for the collector's URL, so their `POST` (which carries
+  `authorization` and `content-type` headers) is preflighted: collectors
+  MUST answer `OPTIONS /events` without requiring auth, allowing the
+  `authorization` and `content-type` headers.
 
 ## What is reference-only
 
@@ -55,7 +60,8 @@ modes in CI. A collector is conformant when both modes exit 0.
 
 `schemaVersion: 1` is current. A future version 2 must be additive from
 the collector's point of view (an old collector answers 400
-`unsupported schemaVersion` — the agent then knows to stop, not to
-retry), never silently reinterpreted. Field-level changes that old
+`unsupported schemaVersion` — the agent dead-letters that batch and
+keeps reporting newer traffic; it does not stop reporting altogether),
+never silently reinterpreted. Field-level changes that old
 collectors must tolerate ride under the unknown-fields-are-dropped
 rule.

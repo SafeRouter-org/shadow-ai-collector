@@ -12,6 +12,6 @@
     "test:conformance": "node spec/conformance/run.mjs"
   },
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.13"
   }
 }

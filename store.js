@@ -64,11 +64,13 @@ const DAY = 24 * 60 * 60 * 1000;
  */
 export function openStore(path) {
   const db = new DatabaseSync(path);
-  // WAL buys concurrent readers during dashboard queries; NORMAL keeps the
-  // fsync cost low, which matters on the small VPSes this targets. Both are
+  // WAL buys concurrent readers during dashboard queries; FULL makes the
+  // contract's "200 means durably stored" true across power loss (NORMAL
+  // would acknowledge commits that a crash can lose). Write volume is tiny
+  // (one fsync per batch), so the cost is negligible. Both pragmas are
   // no-ops for an in-memory database.
   db.exec('PRAGMA journal_mode = WAL');
-  db.exec('PRAGMA synchronous = NORMAL');
+  db.exec('PRAGMA synchronous = FULL');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec(SCHEMA);
 
@@ -216,7 +218,7 @@ export function openStore(path) {
    * the extension's envelope fields (camelCase, classes parsed), which is
    * what both the dashboard and the OCSF export want.
    */
-  function listEvents({ limit = 50, action, type, flagged = false } = {}) {
+  function listEvents({ limit = 50, action, type, flagged = false, receivedAfter } = {}) {
     const where = [];
     const params = [];
     if (action) {
@@ -229,6 +231,14 @@ export function openStore(path) {
     }
     // "flagged" = the two things a compliance lead actually triages first.
     if (flagged) where.push("(action = 'blocked' OR type = 'exception-request')");
+    // Incremental-pull cursor: strictly greater than the last received_at
+    // a consumer has seen. received_at is collector-owned (monotonic per
+    // deployment), so it never misses late-arriving older events the way a
+    // client ts-based cursor would.
+    if (receivedAfter) {
+      where.push('received_at > ?');
+      params.push(receivedAfter);
+    }
     params.push(limit);
     const rows = db
       .prepare(
@@ -240,16 +250,25 @@ export function openStore(path) {
   }
 
   /** Raw rows for the CSV export: snake_case columns, classes as JSON text. */
-  function rawEvents(limit) {
+  function rawEvents(limit, receivedAfter) {
     return db
-      .prepare('SELECT * FROM events ORDER BY ts DESC, event_id DESC LIMIT ?')
-      .all(limit);
+      .prepare(
+        `SELECT * FROM events ${receivedAfter ? 'WHERE received_at > ?' : ''}
+         ORDER BY ts DESC, event_id DESC LIMIT ?`
+      )
+      .all(...(receivedAfter ? [receivedAfter, limit] : [limit]));
   }
 
-  /** Delete events older than `maxDays` days. Returns the number removed. */
+  /**
+   * Delete events older than `maxDays` days. Returns the number removed.
+   *
+   * The window is measured on received_at (collector-owned arrival time),
+   * not the reporter's ts: a client-supplied timestamp must not decide how
+   * long a row lives in the store.
+   */
   function sweepRetention(maxDays) {
     const cutoff = new Date(Date.now() - maxDays * DAY).toISOString();
-    return db.prepare('DELETE FROM events WHERE ts < ?').run(cutoff).changes;
+    return db.prepare('DELETE FROM events WHERE received_at < ?').run(cutoff).changes;
   }
 
   function bumpCounter(name, n = 1) {

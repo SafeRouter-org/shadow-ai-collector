@@ -7,9 +7,12 @@
  * extension may gain fields ahead of the collector, and dropping them keeps
  * old collectors forward-compatible instead of dead-lettering batches.
  *
- * "Cap" means truncate for free-text-ish fields (site, app, subject) and
- * reject for identifiers (eventId, relatedEventId, deviceId), where a
- * truncated id would silently break dedupe and exception correlation.
+ * "Cap" means truncate for free-text-ish fields (app, subject) and reject
+ * for identifiers (eventId, relatedEventId, deviceId), where a truncated id
+ * would silently break dedupe and exception correlation. `site` and class
+ * names are stricter still: they are rendered into Slack alerts and CSV
+ * cells, so they must be a hostname and a lowercase class key — not free
+ * text.
  */
 
 export const EVENT_TYPES = ['paste', 'drop', 'upload', 'visit', 'exception-request'];
@@ -26,6 +29,18 @@ const MAX_SUBJECT_EMAIL = 254; // RFC 5321 limit — the agent caps at 200/254
 // A safety valve on classes cardinality: the engine knows ~11 classes today;
 // 64 leaves room without letting one event carry an unbounded dictionary.
 const MAX_CLASS_KEYS = 64;
+
+// Site and class keys are rendered into Slack alerts and CSV cells, where a
+// crafted string could ping a channel or inject a spreadsheet formula. Both
+// fields therefore carry a strict charset, not just a length cap.
+const HOSTNAME_RE = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/;
+const BRACKETED_IPV6_RE = /^\[[0-9a-f:.]+\]$/;
+const CLASS_KEY_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+
+// A future ts would otherwise sit outside every retention sweep and every
+// window query forever, so anything past the server clock (beyond this small
+// tolerance for ordinary clock skew) is clamped to receive time.
+const FUTURE_SKEW_MS = 60 * 1000;
 
 function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -75,15 +90,32 @@ export function validateEvent(raw, now = new Date()) {
   } else {
     // Lowercase: hostnames are case-insensitive and the dashboard groups
     // by site, so "ChatGPT.com" and "chatgpt.com" must be one row.
-    event.site = raw.site.toLowerCase().slice(0, MAX_SITE);
+    const site = raw.site.toLowerCase();
+    // Sites flow into Slack alerts (where "<!channel>" would ping the
+    // channel), CSV cells (Excel formula injection) and SQL-adjacent
+    // tooling, so the field must be a hostname, not free text. A real
+    // hostname is letters/digits/hyphens/dots (or a bracketed IPv6
+    // literal); anything else is rejected, not truncated — the extension
+    // always sends location.hostname, so legit reporters pass untouched.
+    if (site.length > MAX_SITE || !(HOSTNAME_RE.test(site) || BRACKETED_IPV6_RE.test(site))) {
+      errors.push('site: must be a hostname (letters, digits, dots, hyphens)');
+    } else {
+      event.site = site;
+    }
   }
 
-  // --- ts: parseable, else coerce to server time --------------------------
+  // --- ts: parseable, else coerce to server time; never in the future ------
   // The reporter sends ISO strings; a clock-skewed device may send garbage.
   // Rather than dropping the whole event we stamp it on arrival, which keeps
-  // the timeline roughly right and the event count exact.
+  // the timeline roughly right and the event count exact. A *future* ts is
+  // clamped to receive time: a far-future timestamp would otherwise never
+  // age out of the 24h/7d windows nor ever be removed by retention.
   const parsed = raw.ts === undefined || raw.ts === null ? NaN : new Date(raw.ts).getTime();
-  event.ts = Number.isFinite(parsed) ? new Date(parsed).toISOString() : now.toISOString();
+  if (Number.isFinite(parsed)) {
+    event.ts = parsed > now.getTime() + FUTURE_SKEW_MS ? now.toISOString() : new Date(parsed).toISOString();
+  } else {
+    event.ts = now.toISOString();
+  }
 
   // --- classes: object of finite, non-negative numbers --------------------
   if (!isPlainObject(raw.classes)) {
@@ -99,6 +131,13 @@ export function validateEvent(raw, now = new Date()) {
         const v = raw.classes[k];
         if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
           errors.push(`classes.${k}: must be a finite non-negative number`);
+          bad = true;
+          break;
+        }
+        // Class names join hostnames in Slack alerts and CSV cells; the
+        // engine's own keys are lowercase words (pan, aadhaar, creditcard…).
+        if (!CLASS_KEY_RE.test(k)) {
+          errors.push(`classes.${k}: must be a lowercase class name (letters, digits, _ -)`);
           bad = true;
           break;
         }

@@ -149,6 +149,11 @@ const cases = [
     },
     expect: { status: 413 },
   },
+  {
+    name: 'a CORS preflight is answered without auth',
+    req: { method: 'OPTIONS', path: '/events' },
+    expect: { status: 204, cors: true },
+  },
 ];
 
 if (TOKEN) {
@@ -173,6 +178,11 @@ if (TOKEN) {
         body: { schemaVersion: 1, events: [ev('conf-c16-auth')] },
       },
       expect: { status: 200, json: { accepted: 1 }, requireKeys: RESPONSE_KEYS },
+    },
+    {
+      name: 'a CORS preflight does not need the token',
+      req: { method: 'OPTIONS', path: '/events' },
+      expect: { status: 204, cors: true },
     },
   );
 }
@@ -232,6 +242,14 @@ for (const c of cases) {
     }
     if (c.expect.hasError && json !== null && !json.error) {
       problems.push('expected an "error" field in the body');
+    }
+    if (c.expect.cors) {
+      if (!res.headers.get('access-control-allow-origin')) {
+        problems.push('missing access-control-allow-origin on the preflight response');
+      }
+      const allow = (res.headers.get('access-control-allow-headers') || '').toLowerCase();
+      if (!allow.includes('authorization')) problems.push('access-control-allow-headers must include authorization');
+      if (!allow.includes('content-type')) problems.push('access-control-allow-headers must include content-type');
     }
     outcome = problems.length ? problems.join('; ') : null;
   } catch (err) {

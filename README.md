@@ -16,8 +16,9 @@ appeared: validation whitelists known fields and drops everything else.
 ## Quickstart
 
 ```sh
-SAM_TOKEN=change-me node server.js
-# [collector] listening on http://0.0.0.0:8787
+SAM_TOKEN=change-me SAM_ADMIN_TOKEN=admin-change-me node server.js
+# [collector] listening on http://127.0.0.1:8787
+# (set SAM_HOST=0.0.0.0 to accept connections from the network)
 ```
 
 Then point the extension at it (managed policy `governance.endpoint`, or the
@@ -32,7 +33,10 @@ For local testing the dashboard is at `http://localhost:8787/`.
 
 | Env var             | Default          | Meaning                                             |
 | ------------------- | ---------------- | --------------------------------------------------- |
-| `SAM_TOKEN`         | _(unset)_        | Bearer token for `POST /events`. Unset ⇒ auth disabled (a startup warning is logged). |
+| `SAM_TOKEN`         | _(unset)_        | Ingest bearer token for `POST /events`. Unset ⇒ ingest auth disabled (a startup warning is logged). |
+| `SAM_TOKEN_PREVIOUS`| _(unset)_        | Second ingest token, accepted alongside `SAM_TOKEN` during rotation; remove it once every device has the new token. |
+| `SAM_ADMIN_TOKEN`   | _(unset)_        | Read-API token (`/api/*`, dashboard data, CSV/OCSF). Unset ⇒ reads fail closed with 403 — never open. |
+| `SAM_HOST`          | `127.0.0.1`      | Listen address. The Docker image sets `SAM_HOST=0.0.0.0`; on a bare host prefer the loopback default and front it with a proxy. |
 | `SAM_PORT`          | `8787`           | Listen port.                                        |
 | `SAM_DB`            | `./collector.db` | SQLite file path (`:memory:` for ephemeral).        |
 | `SAM_SLACK_WEBHOOK` | _(unset)_        | Slack incoming-webhook URL for blocked-event alerts.|
@@ -41,12 +45,22 @@ For local testing the dashboard is at `http://localhost:8787/`.
 
 ## HTTP API
 
+The read APIs below are guarded by the **admin token** — send
+`authorization: Bearer <SAM_ADMIN_TOKEN>`; the ingest token lives in every
+employee's browser and must not be able to read the dashboard. Reads fail
+closed: with no `SAM_ADMIN_TOKEN` configured they answer 403.
+
+Export endpoints accept a cursor, `?received_after=<ISO instant>`, returning
+events that arrived strictly after it — collector-owned arrival time, so
+late-arriving older events are never skipped by an incremental pull.
+
 | Method & path | Description |
 | --- | --- |
+| `OPTIONS /events` | CORS preflight, answered without auth (agents run in browsers without host permissions for the collector): 204 with `Access-Control-Allow-Origin: *` and allowed headers `authorization, content-type`. |
 | `POST /events` | Ingest. Body: `{"schemaVersion":1,"events":[…]}` — a single bare event object is also tolerated. Requires `authorization: Bearer <token>` when `SAM_TOKEN` is set. Responds `{"accepted":n,"duplicates":n,"invalid":n,"errors":[…]}`; `errors` is capped at 20 entries of `{eventId, error}` while `invalid` counts them all. Bodies over 1 MB are rejected with 413. |
 | `GET /api/stats?days=30` | Aggregates over the `days` window (1–365): `totals {events, blocked, devices}`, plus fixed `last24h` / `last7d` convenience windows, `byDay [{day, events, blocked}]`, `bySite [{site, events, blocked, topClass}]`, `byClass [{klass, events, strong}]`, and `ingest` rejection counters. |
 | `GET /api/events?limit=50&action=blocked&type=exception-request&flagged=1` | Newest-first events, `limit` capped at 500. Filters combine; `flagged=1` means *blocked or exception-request*. Returns a bare JSON array. |
-| `GET /api/events.csv` | CSV of the last 10,000 events (header row; `classes` JSON in one cell). Newest first. |
+| `GET /api/events.csv` | CSV of the last 10,000 events (header row; `classes` JSON in one cell). Newest first. Cursor: `received_after`. |
 | `GET /api/ocsf?days=30` | Array of OCSF v1.1-style findings (below), capped at 1,000, newest first. |
 | `GET /`, `/index.html`, `/app.js`, `/style.css` | The dashboard. Anything else under `/` is 404. |
 | `GET /health` | `{"ok":true}`. |
@@ -66,8 +80,8 @@ service's API. The Rust production collector in the SafeRouter stack and
 any future port implement the same surface; a contract change is a PR to
 `spec/` first, implementations follow.
 
-`spec/conformance/run.mjs` is a black-box suite (14 checks open mode,
-17 with a token) that certifies any implementation over plain HTTP:
+`spec/conformance/run.mjs` is a black-box suite (15 checks open mode,
+19 with a token) that certifies any implementation over plain HTTP:
 
 ```sh
 SAM_DB=/tmp/c.db SAM_PORT=8791 node server.js &
@@ -79,18 +93,23 @@ the versioning rules.
 
 ## OCSF mapping notes
 
-`GET /api/ocsf` maps each event to a best-effort **OCSF v1.1 "Data Loss
-Prevention"** finding (class_uid `2017`); see
-[schema.ocsf.io](https://schema.ocsf.io/classes/data_loss_prevention). Fixed
-choices, all documented in `ocsf.js`:
+`GET /api/ocsf` maps each event to a best-effort **OCSF "Data Security
+Finding"** (class_uid `2006`, category_uid `2` Findings); see
+[schema.ocsf.io](https://schema.ocsf.io/classes/data_security_finding),
+verified against OCSF 1.6.0 and the live schema. Earlier versions mapped to
+class `2017` "Data Loss Prevention" with `activity_id: 2` ("Report") — the
+wrong class, which SIEMs would not parse. Fixed choices, all documented in
+`ocsf.js`:
 
-- `activity_id: 2` ("Report") always — the extension reports enforcement
-  decisions; it does not perform dispositions itself.
+- `activity_id: 1` ("Create") always — each stored event becomes one new,
+  immutable finding: the extension reports enforcement decisions, it does
+  not update or close findings.
 - `severity_id` comes from the action: allowed→1 Informational, audited→2 Low,
   warned→3 Medium, blocked→4 High. Volume is *not* factored in; it lives in
   `attrs` for the SIEM to threshold on.
-- `time` is epoch milliseconds; `metadata.uid` is the event id (dedupe-safe);
-  `metadata.product` identifies the extension version.
+- `time` is epoch milliseconds; `finding_info.uid` and `metadata.uid` carry
+  the event id (dedupe-safe); `metadata.product` identifies the extension
+  version; `metadata.version` is the OCSF schema version targeted (1.6.0).
 - The site goes into `resources[0].name` — OCSF has no first-class
   "third-party web app" resource, and endpoint objects would misstate a
   browser paste as a network flow.
@@ -106,15 +125,25 @@ your side.
 
 Shows totals for 24h/7d, blocked counts, distinct devices, a by-site table
 (events, blocked, most-seen class), a by-class table, and the 50 most recent
-blocked/exception events. Refreshes every 30 seconds.
+blocked/exception events **with their subject and relatedEventId**, so an
+exception request can be triaged against the event it contests. The page
+prompts for the admin token and keeps it in sessionStorage. Refreshes every
+30 seconds; day windows are UTC.
 
 ## Honest limitations
 
 - **Single process, single SQLite file.** Fine for tens of browsers batching
   every few minutes. If you outgrow that, the answer is a real queue and a
   warehouse — not sharding this.
+- **Backups must use SQLite's backup mechanism, not a file copy.** The
+  database runs in WAL mode, so `cp collector.db backup.db` can miss
+  whatever is still in `collector.db-wal`. Use
+  `sqlite3 collector.db ".backup 'backup.db'"` (or `VACUUM INTO`) for a
+  consistent snapshot.
 - **One shared bearer token.** Every reporter shares it; rotating it rotates
-  everyone. There is no per-device auth.
+  everyone. There is no per-device auth, and events are therefore forgeable
+  by anyone holding the token: treat this data as **awareness telemetry,
+  not evidence-grade audit**.
 - **No TLS.** Put a reverse proxy (Caddy/nginx) in front; the extension can
   only send tokens it trusts to an `https://` endpoint in practice.
 - **The `strong` column is approximate.** Events carry one strong-identifier
@@ -132,10 +161,15 @@ what where*), so:
 
 - deploy it **inside the perimeter** — a VLAN or VPN, not the public internet;
 - terminate **TLS in front** of it and keep the bearer token secret;
-- **rotate the token** when a laptop or admin leaves;
-- the dashboard and CSV export have the same auth story as the ingest token —
-  anyone who can reach the port can read aggregate behavior, so do not bind
-  it to a shared network unprotected;
+- **rotate the ingest token** without dropping events: set `SAM_TOKEN` to
+  the new value and `SAM_TOKEN_PREVIOUS` to the old one, redeploy the new
+  token to devices, then remove `SAM_TOKEN_PREVIOUS`. (The agent
+  dead-letters 401s — with a single token, rotation silently drops events
+  from every device that has not picked up the new one yet);
+- reads are guarded by a **separate admin token** (`SAM_ADMIN_TOKEN`) and
+  fail closed when it is unset; the ingest token must never grant reads;
+- bind deliberately: the default is `127.0.0.1`; `SAM_HOST=0.0.0.0` (or the
+  Docker image) exposes the port to the network by intent;
 - retention (`SAM_MAX_DAYS`, default 180 days) bounds how much history a
   compromise of the host exposes.
 

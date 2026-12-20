@@ -41,6 +41,19 @@ const PUBLIC_FILES = {
 
 const DEFAULT_PUBLIC_DIR = fileURLToPath(new URL('./public/', import.meta.url));
 
+// The extension runs without host permissions for the collector, so its
+// POST (Authorization + content-type headers) triggers a CORS preflight the
+// collector must answer, or every report dies in the browser. Browsers send
+// no Authorization on the preflight itself, so OPTIONS is answered before
+// auth. `*` is safe: the bearer token is the credential, and wildcard ACAO
+// is ignored for credentialed requests.
+const CORS_HEADERS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'authorization, content-type',
+  'access-control-max-age': '86400',
+};
+
 const CSV_COLUMNS = [
   'event_id', 'ts', 'site', 'app', 'type', 'action', 'classes',
   'total_identifiers', 'strong_identifiers', 'bytes', 'scanned_bytes',
@@ -63,6 +76,8 @@ const CSV_COLUMNS = [
  */
 export function createServer(opts = {}) {
   const token = opt(opts.token, process.env.SAM_TOKEN, '');
+  const previousToken = opt(opts.previousToken, process.env.SAM_TOKEN_PREVIOUS, '');
+  const adminToken = opt(opts.adminToken, process.env.SAM_ADMIN_TOKEN, '');
   const dbPath = opt(opts.dbPath, process.env.SAM_DB, './collector.db');
   const maxDays = intOr(opt(opts.maxDays, process.env.SAM_MAX_DAYS, 180), 180);
   const slackUrl = opt(opts.slackUrl, process.env.SAM_SLACK_WEBHOOK, '');
@@ -76,7 +91,12 @@ export function createServer(opts = {}) {
   if (!token) {
     // One startup warning, not per-request noise: the deployment is open
     // until this is set, and that fact should be visible in the logs.
-    log('auth disabled: set SAM_TOKEN');
+    log('ingest auth disabled: set SAM_TOKEN');
+  }
+  if (!adminToken) {
+    // Fail closed: read APIs answer 403 until an admin token is configured,
+    // rather than exposing subject emails and device ids to the network.
+    log('read APIs disabled: set SAM_ADMIN_TOKEN to serve /api/* and the dashboard data');
   }
   log(`db: ${dbPath}`);
 
@@ -103,8 +123,10 @@ export function createServer(opts = {}) {
   function sendJson(res, status, obj) {
     const body = JSON.stringify(obj);
     res.writeHead(status, {
+      ...CORS_HEADERS,
       'content-type': 'application/json; charset=utf-8',
       'content-length': Buffer.byteLength(body),
+      'x-content-type-options': 'nosniff',
     });
     res.end(body);
   }
@@ -144,13 +166,33 @@ export function createServer(opts = {}) {
 
   // Constant-time compare so a wrong token costs the same as a nearly-right
   // one. Length mismatch short-circuits; that leaks length, not secrets.
+  function bearerOf(req) {
+    const m = /^bearer\s+(.+)$/i.exec((req.headers.authorization || '').trim());
+    return m ? m[1] : null;
+  }
+
+  function matches(given, expected) {
+    if (!expected) return false;
+    const g = Buffer.from(given);
+    const e = Buffer.from(expected);
+    return g.length === e.length && timingSafeEqual(g, e);
+  }
+
+  // Ingest accepts the current token and, while set, the previous one, so
+  // token rotation does not silently drop events from devices that have not
+  // picked up the new token yet.
   function authorized(req) {
     if (!token) return true;
-    const m = /^bearer\s+(.+)$/i.exec((req.headers.authorization || '').trim());
-    if (!m) return false;
-    const given = Buffer.from(m[1]);
-    const expected = Buffer.from(token);
-    return given.length === expected.length && timingSafeEqual(given, expected);
+    const given = bearerOf(req);
+    if (!given) return false;
+    return matches(given, token) || (!!previousToken && matches(given, previousToken));
+  }
+
+  // Reads are guarded by a separate admin credential — the ingest token
+  // sits in every employee's browser and must not read the dashboard.
+  function authorizedAdmin(req) {
+    const given = bearerOf(req);
+    return !!given && matches(given, adminToken);
   }
 
   // --- routes --------------------------------------------------------------
@@ -238,7 +280,20 @@ export function createServer(opts = {}) {
     return obj.schemaVersion !== undefined && obj.schemaVersion !== 1;
   }
 
-  function handleApi(url, res) {
+  function handleApi(url, res, req) {
+    // Fail closed: no admin token configured means no reads at all.
+    if (!adminToken) return sendJson(res, 403, { error: 'read access disabled: set SAM_ADMIN_TOKEN' });
+    if (!authorizedAdmin(req)) return sendJson(res, 401, { error: 'unauthorized' });
+
+    // Incremental-pull cursor: strictly-after received_at. Garbage in, 400.
+    const cursorParam = url.searchParams.get('received_after');
+    let receivedAfter;
+    if (cursorParam) {
+      const t = new Date(cursorParam);
+      if (Number.isNaN(t.getTime())) return sendJson(res, 400, { error: 'received_after: must be an ISO 8601 timestamp' });
+      receivedAfter = t.toISOString();
+    }
+
     const p = url.pathname;
     if (p === '/api/stats') {
       const days = clampInt(url.searchParams.get('days'), 30, 1, 365);
@@ -253,18 +308,18 @@ export function createServer(opts = {}) {
       if (action && !ACTIONS.includes(action)) return sendJson(res, 400, { error: `unknown action: ${action}` });
       if (type && !EVENT_TYPES.includes(type)) return sendJson(res, 400, { error: `unknown type: ${type}` });
       const flagged = url.searchParams.get('flagged') === '1';
-      return sendJson(res, 200, store.listEvents({ limit, action, type, flagged }));
+      return sendJson(res, 200, store.listEvents({ limit, action, type, flagged, receivedAfter }));
     }
     if (p === '/api/events.csv') {
-      return sendCsv(res, store.rawEvents(CSV_CAP));
+      return sendCsv(res, store.rawEvents(CSV_CAP, receivedAfter));
     }
     if (p === '/api/ocsf') {
       const days = clampInt(url.searchParams.get('days'), 30, 1, 365);
-      const events = store.listEvents({ limit: OCSF_CAP });
-      // listEvents already orders newest-first and caps; filter to the
-      // window in JS — the cap keeps the scan bounded regardless.
+      // listEvents orders newest-first and caps (OCSF_CAP bounds the scan);
+      // the days window is then filtered in JS.
       const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-      return sendJson(res, 200, events.filter((e) => e.ts >= since).map(toOcsf));
+      const recent = store.listEvents({ limit: OCSF_CAP, receivedAfter });
+      return sendJson(res, 200, recent.filter((e) => e.ts >= since).map(toOcsf));
     }
     return sendJson(res, 404, { error: 'not found' });
   }
@@ -288,7 +343,12 @@ export function createServer(opts = {}) {
   function csvEscape(v) {
     if (v === null || v === undefined) return '';
     const s = String(v);
-    return /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+    const quoted = /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
+    // Spreadsheet formula injection: Excel/LibreOffice evaluate cells that
+    // start with =, +, - or @ (and strip leading tabs). The value can only
+    // be a hostname or a validated class key today; the neutralization
+    // covers hand-written DB rows and future columns anyway.
+    return /^[=+\-@\t\r]/.test(quoted) ? `'${quoted}` : quoted;
   }
 
   async function handleStatic(pathname, req, res) {
@@ -299,9 +359,15 @@ export function createServer(opts = {}) {
     try {
       const body = await fs.readFile(`${publicDir}${entry.file}`);
       res.writeHead(200, {
+        ...CORS_HEADERS,
         'content-type': entry.type,
         'content-length': body.length,
         'cache-control': 'no-cache', // tiny files; always fresh beats stale dashboards
+        // The dashboard loads scripts/styles from itself only, and connects
+        // only to its own origin's APIs.
+        'content-security-policy':
+          "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+        'x-content-type-options': 'nosniff',
       });
       res.end(body);
     } catch {
@@ -313,6 +379,14 @@ export function createServer(opts = {}) {
     const url = new URL(req.url, 'http://localhost'); // base is irrelevant; only pathname/search matter
     const p = url.pathname;
 
+    // CORS preflight: browsers send no Authorization here, so this is
+    // answered before any auth check, for any path.
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, CORS_HEADERS);
+      res.end();
+      return;
+    }
+
     if (p === '/events') {
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST only' });
       return handleIngest(req, res);
@@ -323,7 +397,7 @@ export function createServer(opts = {}) {
     }
     if (p.startsWith('/api/')) {
       if (req.method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
-      return handleApi(url, res);
+      return handleApi(url, res, req);
     }
     if (req.method === 'GET') return handleStatic(p, req, res);
     return sendJson(res, 404, { error: 'not found' });
@@ -358,9 +432,10 @@ export function createServer(opts = {}) {
 // embedding does not bind a port.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = intOr(process.env.SAM_PORT, DEFAULT_PORT);
+  const host = process.env.SAM_HOST || '127.0.0.1';
   const server = createServer();
-  server.listen(port, () => {
-    console.log(`[collector] listening on http://0.0.0.0:${port}`);
+  server.listen(port, host, () => {
+    console.log(`[collector] listening on http://${host}:${port}`);
   });
   const shutdown = async (signal) => {
     console.log(`[collector] ${signal}, shutting down`);
