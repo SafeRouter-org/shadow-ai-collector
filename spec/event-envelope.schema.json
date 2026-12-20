@@ -83,9 +83,9 @@
       "description": "For exception-request: the eventId being contested."
     },
     "deviceId": {
-      "type": "string",
+      "type": ["string", "null"],
       "maxLength": 128,
-      "description": "Random id generated once per browser profile."
+      "description": "Random id generated once per browser profile. The reporter emits an explicit null when it has none — null means 'no device identity' and collectors treat it as absent (the field's presence is not a signal)."
     },
     "agentVersion": {
       "type": "string",

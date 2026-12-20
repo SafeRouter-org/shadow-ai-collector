@@ -123,8 +123,11 @@ if (!eventMatch) {
         const sub = openapiText.match(re);
         return sub ? ((sub[1].match(/^type:\s*([a-z]+)/m) || [])[1] ?? undefined) : undefined;
       })();
-    if (openapiType && envProp.type && openapiType !== envProp.type) {
-      errors.push(`openapi Event.${name}: type ${openapiType} disagrees with the envelope's ${envProp.type}`);
+    if (openapiType && envProp.type && !([].concat(envProp.type).includes(openapiType))) {
+      // The envelope may declare a union ("type": ["string", "null"]):
+      // the OpenAPI side names the non-null member and agrees if it is
+      // one of the union's members.
+      errors.push(`openapi Event.${name}: type ${openapiType} disagrees with the envelope's ${JSON.stringify(envProp.type)}`);
     }
     const oaMin = Number((inline.match(/minimum:\s*(-?\d+)/) || [])[1]);
     if (!Number.isNaN(oaMin) && envProp.minimum !== undefined && oaMin !== envProp.minimum) {

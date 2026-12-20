@@ -193,7 +193,7 @@ components:
         scannedBytes: { type: integer, minimum: 0 }
         unscannedFiles: { type: integer, minimum: 0 }
         relatedEventId: { type: string, maxLength: 128 }
-        deviceId: { type: string, maxLength: 128 }
+        deviceId: { type: [string, 'null'], maxLength: 128 }
         agentVersion: { type: string, maxLength: 64 }
         subject:
           type: object
