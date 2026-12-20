@@ -133,6 +133,30 @@ if (!eventMatch) {
     if (!Number.isNaN(oaMin) && envProp.minimum !== undefined && oaMin !== envProp.minimum) {
       errors.push(`openapi Event.${name}: minimum ${oaMin} disagrees with the envelope's ${envProp.minimum}`);
     }
+    // Nested additionalProperties agreement (2026-12-20 review, P2-4): an
+    // object property may constrain its member type (classes is a map to
+    // integer counts; strongClasses the same). The checker used to skip
+    // additionalProperties entirely — which is exactly how a
+    // number-vs-integer drift survived: the top-level type ("object")
+    // agreed while the member type did not. Both sides state the member
+    // type inline (`additionalProperties: { type: X, minimum: N }`).
+    const envNested = envProp.additionalProperties;
+    if (envNested && envNested.type) {
+      // A larger property is written as an indented sub-block; its
+      // additionalProperties line carries the member type.
+      const block = openapiText.match(new RegExp(`^ {8}${name}:\\n((?:[ ]{10}.*\\n?)*)`, 'm'));
+      const nested = block ? ((block[1].match(/^ {10}additionalProperties:.*?type:\s*([a-z]+)/m) || [])[1]) : undefined;
+      if (!nested) {
+        errors.push(`openapi Event.${name}: the envelope constrains additionalProperties to ${JSON.stringify([].concat(envNested.type).join('|'))} but the OpenAPI side states no member type`);
+      } else if (!([].concat(envNested.type).includes(nested))) {
+        errors.push(`openapi Event.${name}.additionalProperties: type ${nested} disagrees with the envelope's ${JSON.stringify(envNested.type)}`);
+      } else {
+        const oaNestedMin = Number((block[1].match(/^ {10}additionalProperties:.*?minimum:\s*(-?\d+)/m) || [])[1]);
+        if (!Number.isNaN(oaNestedMin) && envNested.minimum !== undefined && oaNestedMin !== envNested.minimum) {
+          errors.push(`openapi Event.${name}.additionalProperties: minimum ${oaNestedMin} disagrees with the envelope's ${envNested.minimum}`);
+        }
+      }
+    }
   }
   for (const name of required) {
     if (!(envelope.required || []).includes(name)) {
