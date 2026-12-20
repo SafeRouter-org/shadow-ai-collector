@@ -116,6 +116,14 @@ const cases = [
     expect: { status: 200, json: { accepted: 1, invalid: 0 }, requireKeys: RESPONSE_KEYS },
   },
   {
+    name: 'a stale-but-parseable ts is kept, not dropped (clock skew)',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { ...ev('conf-c9b-stale'), ts: '2020-01-01T00:00:00Z' },
+    },
+    expect: { status: 200, json: { accepted: 1, invalid: 0 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
     name: 'an empty batch is a valid no-op',
     req: { method: 'POST', path: '/events', headers: HEADERS, body: { schemaVersion: 1, events: [] } },
     expect: { status: 200, json: { accepted: 0, duplicates: 0, invalid: 0, errors: [] }, requireKeys: RESPONSE_KEYS },

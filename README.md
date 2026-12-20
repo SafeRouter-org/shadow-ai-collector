@@ -66,8 +66,8 @@ service's API. The Rust production collector in the SafeRouter stack and
 any future port implement the same surface; a contract change is a PR to
 `spec/` first, implementations follow.
 
-`spec/conformance/run.mjs` is a black-box suite (13 checks open mode,
-16 with a token) that certifies any implementation over plain HTTP:
+`spec/conformance/run.mjs` is a black-box suite (14 checks open mode,
+17 with a token) that certifies any implementation over plain HTTP:
 
 ```sh
 SAM_DB=/tmp/c.db SAM_PORT=8791 node server.js &
