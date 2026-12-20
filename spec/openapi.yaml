@@ -203,7 +203,7 @@ components:
             email: { type: string, maxLength: 254 }
     IngestResponse:
       type: object
-      required: [accepted, duplicates, invalid, errors]
+      required: [accepted, duplicates, invalid, storageFailed, errors]
       properties:
         accepted:
           type: integer
@@ -216,17 +216,29 @@ components:
         invalid:
           type: integer
           minimum: 0
-          description: Events rejected by validation. The valid remainder is still stored.
+          description: Events rejected by validation (permanent). The valid remainder is still stored.
+        storageFailed:
+          type: integer
+          minimum: 0
+          description: >
+            Events that passed validation but could not be stored (disk full,
+            database locked). Retryable by contract — a reporter should hold
+            and resend them (they are deduped by eventId on redelivery).
+            Never counted in `invalid`.
         errors:
           type: array
           maxItems: 20
           items:
             type: object
-            required: [eventId, error]
+            required: [eventId, error, kind]
             properties:
               eventId: { type: [string, 'null'] }
               error: { type: string }
-          description: First 20 rejection reasons; `invalid` counts them all.
+              kind:
+                type: string
+                enum: [schema, storage]
+                description: schema = permanent validation rejection; storage = retryable storage failure.
+          description: First 20 rejection reasons; `invalid` counts the schema ones, `storageFailed` the storage ones.
     ErrorResponse:
       type: object
       required: [error]

@@ -49,6 +49,18 @@ CREATE TABLE IF NOT EXISTS counters (
   name  TEXT PRIMARY KEY,
   value INTEGER NOT NULL
 );
+
+-- Why events were rejected, so contract drift is visible as it happens
+-- (2026-12-20 review §1-ter follow-up 2: a bare count cannot tell an
+-- operator that a deployed extension started sending malformed events).
+-- Keys come from the validator's fixed message vocabulary, so the table
+-- stays small; storage failures use their SQLite message. Counted per
+-- event (first error for schema rejections), matching the invalid
+-- counter's unit.
+CREATE TABLE IF NOT EXISTS rejection_reasons (
+  reason TEXT PRIMARY KEY,
+  value  INTEGER NOT NULL
+);
 `;
 
 const INSERT_SQL = `
@@ -255,6 +267,8 @@ export function openStore(path) {
       ingest: {
         invalidEvents: counter('invalid_events'),
         rejectedBatches: counter('rejected_batches'),
+        storageFailures: counter('storage_failures'),
+        topRejectionReasons: topReasons(5),
       },
     };
   }
@@ -347,6 +361,23 @@ export function openStore(path) {
     return db.prepare('SELECT value FROM counters WHERE name = ?').get(name)?.value ?? 0;
   }
 
+  // One row per distinct reason, keyed by the validator's message — a
+  // rising "classes: required object…" count is contract drift made
+  // visible, not a number an operator has to decode from a total.
+  function bumpReason(reason, n = 1) {
+    db.prepare(
+      `INSERT INTO rejection_reasons (reason, value) VALUES (?, ?)
+       ON CONFLICT(reason) DO UPDATE SET value = value + excluded.value`
+    ).run(String(reason).slice(0, 200), n);
+  }
+
+  function topReasons(limit = 5) {
+    return db
+      .prepare('SELECT reason, value FROM rejection_reasons ORDER BY value DESC, reason ASC LIMIT ?')
+      .all(limit)
+      .map((r) => ({ reason: r.reason, count: r.value }));
+  }
+
   function close() {
     db.close();
   }
@@ -358,6 +389,8 @@ export function openStore(path) {
     rawEvents,
     sweepRetention,
     bumpCounter,
+    bumpReason,
+    topReasons,
     counter,
     close,
   };

@@ -88,7 +88,7 @@ test('accepts a batch of events and reports counts', async () => {
     const res = await post(base, '/events', envelope([makeEvent(), makeEvent(), makeEvent()]));
     assert.equal(res.status, 200);
     const body = await res.json();
-    assert.deepEqual(body, { accepted: 3, duplicates: 0, invalid: 0, errors: [] });
+    assert.deepEqual(body, { accepted: 3, duplicates: 0, invalid: 0, storageFailed: 0, errors: [] });
 
     const stats = await (await get(base, `/api/stats`)).json();
     assert.equal(stats.totals.events, 3);
@@ -147,6 +147,70 @@ test('rejects invalid events with reasons and still accepts the valid ones', asy
     const stats = await (await get(base, `/api/stats`)).json();
     assert.equal(stats.totals.events, 1, 'only the valid event is stored');
     assert.equal(stats.ingest.invalidEvents, 3, 'rejections are counted, not just dropped');
+    for (const e of body.errors) {
+      assert.equal(e.kind, 'schema', 'validation rejections are marked as schema (permanent)');
+    }
+  } finally {
+    await stop(server);
+  }
+});
+
+test('storage failures are reported separately from invalid and stay retryable', async () => {
+  const { server, base } = await start();
+  try {
+    // Force the storage layer to fail per-event the way a disk-full or a
+    // locked database does — the event passed validation, so it must NOT
+    // be counted as permanently invalid (the reporter treats `invalid`
+    // as never-retry and would drop an event it could have delivered).
+    const a = makeEvent();
+    const b = makeEvent();
+    const realInsert = server.store.insertEvents.bind(server.store);
+    server.store.insertEvents = (events, receivedAt) => {
+      const result = realInsert(events, receivedAt);
+      if (events.some((e) => e.eventId === b.eventId)) {
+        result.accepted -= 1;
+        result.acceptedEvents = result.acceptedEvents.filter((e) => e.eventId !== b.eventId);
+        result.errors.push({ eventId: b.eventId, error: 'storage: database is locked', });
+      }
+      return result;
+    };
+    const res = await post(base, '/events', envelope([a, b]));
+    assert.equal(res.status, 200, 'a storage failure is not a 4xx');
+    const body = await res.json();
+    assert.equal(body.accepted, 1, 'the event that stored cleanly is still accepted');
+    assert.equal(body.invalid, 0, 'a storage failure must not be counted as permanently invalid');
+    assert.equal(body.storageFailed, 1, 'the retryable failure is reported separately');
+    assert.deepEqual(body.errors, [{ eventId: b.eventId, error: 'storage: database is locked', kind: 'storage' }]);
+
+    const stats = await (await get(base, `/api/stats`)).json();
+    assert.equal(stats.ingest.invalidEvents, 0);
+    assert.equal(stats.ingest.storageFailures, 1, 'storage failures have their own counter');
+    assert.deepEqual(
+      stats.ingest.topRejectionReasons,
+      [{ reason: 'storage: database is locked', count: 1 }],
+      'the storage reason is visible among the rejection reasons'
+    );
+  } finally {
+    await stop(server);
+  }
+});
+
+test('rejection reasons are counted per event and surfaced in stats', async () => {
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope([
+      makeEvent({ eventId: randomUUID(), type: 'exfiltrate' }),
+      makeEvent({ eventId: randomUUID(), type: 'exfiltrate' }),
+      makeEvent({ eventId: randomUUID(), classes: { pan: 'two' } }),
+    ]));
+    const stats = await (await get(base, `/api/stats`)).json();
+    const reasons = Object.fromEntries(stats.ingest.topRejectionReasons.map((r) => [r.reason, r.count]));
+    assert.equal(reasons['type: must be one of paste|drop|upload|visit|exception-request'], 2, 'the same failure class accumulates');
+    assert.equal(Object.values(reasons).reduce((n, v) => n + v, 0), 3, 'one reason row per rejected event');
+    assert.ok(
+      Object.keys(reasons).every((k) => k.length <= 200),
+      'reason keys are bounded'
+    );
   } finally {
     await stop(server);
   }

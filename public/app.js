@@ -124,9 +124,15 @@ async function load() {
     renderFlagged(flagged);
     $('#footer').textContent =
       `Metadata only — this service never receives content. ` +
-      `Rejected so far: ${stats.ingest.invalidEvents} invalid event(s), ` +
-      `${stats.ingest.rejectedBatches} rejected batch(es). ` +
-      `Updated ${fmtTime(new Date().toISOString())}.`;
+      `Rejected so far: ${stats.ingest.invalidEvents} invalid event(s)` +
+      `${stats.ingest.storageFailures ? `, ${stats.ingest.storageFailures} storage failure(s)` : ''}, ` +
+      `${stats.ingest.rejectedBatches} rejected batch(es).` +
+      (stats.ingest.topRejectionReasons && stats.ingest.topRejectionReasons.length
+        ? ` Top reasons: ${stats.ingest.topRejectionReasons
+            .map((r) => `${r.reason} (${r.count})`)
+            .join(', ')}.`
+        : '') +
+      ` Updated ${fmtTime(new Date().toISOString())}.`;
     $('#error').classList.add('hidden');
   } catch (err) {
     showError(err?.message || err);

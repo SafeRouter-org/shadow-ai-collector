@@ -278,7 +278,7 @@ export function createServer(opts = {}) {
 
     const now = new Date();
     const valid = [];
-    const errors = []; // { eventId, error }, capped in the response
+    const errors = []; // { eventId, error, kind }, capped in the response
     let invalid = 0;
     for (const candidate of events) {
       const v = validateEvent(candidate, now);
@@ -286,8 +286,12 @@ export function createServer(opts = {}) {
         valid.push(v.event);
       } else {
         invalid += 1;
+        // Per-event reason, persisted so the dashboard can show contract
+        // drift as it happens (the validator's messages are a fixed
+        // vocabulary — the first error identifies the failure class).
+        store.bumpReason(v.errors[0]);
         if (errors.length < MAX_ERRORS_REPORTED) {
-          errors.push({ eventId: candidate?.eventId ?? null, error: v.errors.join('; ') });
+          errors.push({ eventId: candidate?.eventId ?? null, error: v.errors.join('; '), kind: 'schema' });
         }
       }
     }
@@ -305,10 +309,20 @@ export function createServer(opts = {}) {
       return sendJson(res, 429, { error: `rate limited: max ${RATE_EVENTS} events per key per minute` });
     }
 
-    const stored = store.insertEvents(valid);    if (stored.errors.length > 0) {
-      invalid += stored.errors.length;
+    const stored = store.insertEvents(valid);
+    // Storage failures (disk full, locked database) are NOT validation
+    // rejections: they are retryable, so they must not ride `invalid` —
+    // the reporter treats `invalid` as never-retry and would drop events
+    // it could have delivered (2026-12-20 review §1-ter follow-up 1).
+    // They are counted and reported separately; the Rust collector gives
+    // the same condition a 500 (whole-batch transaction), which the
+    // reporter retries — same semantics, finer grain here.
+    const storageFailed = stored.errors.length;
+    if (storageFailed > 0) {
+      store.bumpCounter('storage_failures', storageFailed);
       for (const e of stored.errors) {
-        if (errors.length < MAX_ERRORS_REPORTED) errors.push(e);
+        store.bumpReason(e.error);
+        if (errors.length < MAX_ERRORS_REPORTED) errors.push({ ...e, kind: 'storage' });
       }
     }
     if (invalid > 0) store.bumpCounter('invalid_events', invalid);
@@ -323,6 +337,7 @@ export function createServer(opts = {}) {
       accepted: stored.accepted,
       duplicates: stored.duplicates,
       invalid,
+      storageFailed,
       errors: errors.slice(0, MAX_ERRORS_REPORTED),
     });
   }

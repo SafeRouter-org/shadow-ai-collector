@@ -46,7 +46,7 @@ const ev = (id) => ({
   agentVersion: '0.5.0',
 });
 
-const RESPONSE_KEYS = ['accepted', 'duplicates', 'invalid', 'errors'];
+const RESPONSE_KEYS = ['accepted', 'duplicates', 'invalid', 'storageFailed', 'errors'];
 
 const cases = [
   {
