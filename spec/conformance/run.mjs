@@ -154,6 +154,43 @@ const cases = [
     expect: { status: 413 },
   },
   {
+    name: 'a batch over the event-count cap is a 413',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { schemaVersion: 1, events: Array.from({ length: 501 }, (_, i) => ev(`conf-cap-${i}`)) },
+    },
+    expect: { status: 413, hasError: true },
+  },
+  {
+    name: 'a provided totalIdentifiers that disagrees with classes is rejected per event',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          { ...ev('conf-c13-total-ok'), classes: { aadhaar: 5 }, totalIdentifiers: 5 },
+          { ...ev('conf-c13-total-bad'), classes: { aadhaar: 5 }, totalIdentifiers: 0 },
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 1, invalid: 1 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'fractional class counts and strong > total are rejected per event',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          { ...ev('conf-c13-frac'), classes: { pan: 1.5 }, totalIdentifiers: 1.5 },
+          { ...ev('conf-c13-strong'), classes: { pan: 2 }, totalIdentifiers: 2, strongIdentifiers: 3 },
+          { ...ev('conf-c13-scan'), type: 'upload', bytes: 100, scannedBytes: 200 },
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 0, invalid: 3 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
     name: 'a CORS preflight is answered without auth',
     req: { method: 'OPTIONS', path: '/events' },
     expect: { status: 204, cors: true },

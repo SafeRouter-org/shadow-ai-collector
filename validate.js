@@ -146,8 +146,8 @@ export function validateEvent(raw, now = new Date()) {
       let bad = false;
       for (const k of keys) {
         const v = raw.classes[k];
-        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
-          errors.push(`classes.${k}: must be a finite non-negative number`);
+        if (!isNonNegativeInteger(v)) {
+          errors.push(`classes.${k}: must be a non-negative integer`);
           bad = true;
           break;
         }
@@ -165,8 +165,9 @@ export function validateEvent(raw, now = new Date()) {
   }
 
   // --- numeric counters ----------------------------------------------------
-  // Missing totals are derived from classes; present-but-wrong types are
-  // rejected, since silently zeroing them would hide real identifier volume.
+  // Missing totals are derived from classes; a *provided* total must agree
+  // with the class counts — silently overwriting it would hide a buggy or
+  // tampering reporter, and a disagreeing total corrupts every aggregate.
   const classSum = event.classes
     ? Object.values(event.classes).reduce((n, v) => n + v, 0)
     : 0;
@@ -174,6 +175,8 @@ export function validateEvent(raw, now = new Date()) {
     event.totalIdentifiers = classSum;
   } else if (!isNonNegativeInteger(raw.totalIdentifiers)) {
     errors.push('totalIdentifiers: must be a non-negative integer');
+  } else if (raw.totalIdentifiers !== classSum) {
+    errors.push(`totalIdentifiers: ${raw.totalIdentifiers} does not match the class sum (${classSum})`);
   } else {
     event.totalIdentifiers = raw.totalIdentifiers;
   }
@@ -188,6 +191,17 @@ export function validateEvent(raw, now = new Date()) {
     }
     if (!isNonNegativeInteger(v)) errors.push(`${key}: must be a non-negative integer`);
     else event[key] = v;
+  }
+
+  // Subset invariants: a "strong" count above the total, or scanned bytes
+  // above the payload, is not an event — it is a broken or lying reporter.
+  if (event.strongIdentifiers !== undefined && event.totalIdentifiers !== undefined
+      && event.strongIdentifiers > event.totalIdentifiers) {
+    errors.push('strongIdentifiers: must not exceed totalIdentifiers');
+  }
+  if (event.scannedBytes !== undefined && event.bytes !== undefined
+      && event.scannedBytes > event.bytes) {
+    errors.push('scannedBytes: must not exceed bytes');
   }
 
   // --- strings that are optional ------------------------------------------

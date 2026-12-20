@@ -36,6 +36,11 @@ async function start(overrides = {}) {
 }
 
 function makeEvent(overrides = {}) {
+  // Derive totalIdentifiers from the classes unless a test overrides it
+  // explicitly — the real reporter derives it too, and a stale default
+  // would now (correctly) trip the totals invariant.
+  const classes = overrides.classes || { email: 1 };
+  const total = overrides.totalIdentifiers ?? Object.values(classes).reduce((n, v) => n + v, 0);
   return {
     schemaVersion: 1,
     eventId: randomUUID(),
@@ -44,8 +49,8 @@ function makeEvent(overrides = {}) {
     app: 'ChatGPT',
     type: 'paste',
     action: 'audited',
-    classes: { email: 1 },
-    totalIdentifiers: 1,
+    classes,
+    totalIdentifiers: total,
     bytes: 100,
     deviceId: 'device-1',
     agentVersion: '0.4.0',
@@ -387,6 +392,94 @@ test('type/action combinations are validated at ingest', async () => {
     assert.equal(body.invalid, 2);
     assert.match(body.errors.map((e) => e.error).join(' '), /type: must be one of/);
     assert.match(body.errors.map((e) => e.error).join(' '), /action: must be one of/);
+  } finally {
+    await stop(server);
+  }
+});
+
+// --- validation invariants (SPEC-9) -----------------------------------------
+
+test('class counts must be non-negative integers', async () => {
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      makeEvent({ eventId: 'ok-int', classes: { pan: 2 }, totalIdentifiers: 2 }),
+      makeEvent({ eventId: 'frac', classes: { pan: 1.5 }, totalIdentifiers: 1.5 }),
+      makeEvent({ eventId: 'neg', classes: { pan: -1 }, totalIdentifiers: -1 }),
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 1);
+    assert.equal(body.invalid, 2);
+    const msgs = body.errors.map((e) => e.error).join(' ');
+    assert.match(msgs, /classes\.pan: must be a non-negative integer/);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a provided totalIdentifiers must equal the class sum', async () => {
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      makeEvent({ eventId: 'wrong-total', classes: { aadhaar: 100 }, totalIdentifiers: 0 }),
+      makeEvent({ eventId: 'right-total', classes: { aadhaar: 100 }, totalIdentifiers: 100 }),
+      makeEvent({ eventId: 'derived', classes: { aadhaar: 7 } }), // absent total: derived
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 2, 'correct and absent totals are accepted');
+    assert.equal(body.invalid, 1);
+    const wrong = body.errors[0];
+    assert.match(wrong.error, /totalIdentifiers: 0 does not match the class sum \(100\)/);
+    assert.equal(wrong.eventId, 'wrong-total');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('strongIdentifiers must not exceed totalIdentifiers', async () => {
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      makeEvent({ eventId: 'ok-strong', classes: { pan: 3 }, totalIdentifiers: 3, strongIdentifiers: 3 }),
+      makeEvent({ eventId: 'too-strong', classes: { pan: 3 }, totalIdentifiers: 3, strongIdentifiers: 4 }),
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 1);
+    assert.match(body.errors[0].error, /strongIdentifiers: must not exceed totalIdentifiers/);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('scannedBytes must not exceed bytes', async () => {
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      makeEvent({ eventId: 'ok-scan', type: 'upload', bytes: 1000, scannedBytes: 500 }),
+      makeEvent({ eventId: 'bad-scan', type: 'upload', bytes: 100, scannedBytes: 101 }),
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 1);
+    assert.match(body.errors[0].error, /scannedBytes: must not exceed bytes/);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a batch over the event-count cap is a 413', async () => {
+  const { server, base } = await start();
+  try {
+    // 500 is the cap; the byte size here is far under 1 MB, so only the
+    // count cap can reject it.
+    const tooMany = Array.from({ length: 501 }, (_, i) => makeEvent({ eventId: `ev-${i}` }));
+    const res = await post(base, '/events', envelope(tooMany));
+    assert.equal(res.status, 413);
+    assert.match((await res.json()).error, /batch exceeds 500 events/);
+
+    const ok = await post(base, '/events', envelope(
+      Array.from({ length: 500 }, (_, i) => makeEvent({ eventId: `ok-${i}` }))
+    ));
+    assert.equal((await ok.json()).accepted, 500, 'the cap is inclusive');
   } finally {
     await stop(server);
   }

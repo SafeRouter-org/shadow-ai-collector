@@ -25,6 +25,11 @@ import { toOcsf } from './ocsf.js';
 // Batches are ≤20 events of well under a KB each; 1 MB is a generous ceiling
 // that still bounds memory against a hostile client.
 const MAX_BODY_BYTES = 1024 * 1024;
+// A separate *event-count* cap: 1 MB of tiny events would otherwise admit
+// ~100k rows, and a brute-force reporter could hammer the store and the
+// dedupe index with garbage. The extension sends 20/batch; 500 leaves 25×
+// headroom for future batching while bounding a single request's work.
+const MAX_BATCH_EVENTS = 500;
 const MAX_ERRORS_REPORTED = 20; // per response; `invalid` counts them all
 const EVENTS_CAP = 500;
 const CSV_CAP = 10000;
@@ -253,6 +258,12 @@ export function createServer(opts = {}) {
     if (Array.isArray(parsed?.events)) {
       if (rejectedSchema(parsed)) return sendJson(res, 400, { error: 'unsupported schemaVersion' });
       events = parsed.events;
+      if (events.length > MAX_BATCH_EVENTS) {
+        // 413 like the byte cap: this is a request-shape problem, not a
+        // per-event validation problem — there is nothing valid to report.
+        store.bumpCounter('rejected_batches');
+        return sendJson(res, 413, { error: `batch exceeds ${MAX_BATCH_EVENTS} events` });
+      }
     } else if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       if (rejectedSchema(parsed)) return sendJson(res, 400, { error: 'unsupported schemaVersion' });
       events = [parsed];
