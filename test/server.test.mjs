@@ -680,12 +680,58 @@ test('received_after returns only events that arrived after it', async () => {
 test('CSV neutralizes spreadsheet formula injection', async () => {
   const { server, base } = await start();
   try {
+    // A formula payload that also triggers RFC-4180 quoting (comma +
+    // quotes): the old implementation checked the *quoted* string for a
+    // formula prefix, saw the leading double-quote and waved it through —
+    // spreadsheets unwrap the quotes on parse and evaluate the formula.
     await post(base, '/events', envelope([
       makeEvent({ relatedEventId: '=cmd', type: 'exception-request', action: 'allowed' }),
+      makeEvent({
+        eventId: 'ev-quoted',
+        type: 'exception-request',
+        action: 'allowed',
+        relatedEventId: '=HYPERLINK("http://evil","x")',
+      }),
+      makeEvent({ eventId: 'ev-plus', type: 'exception-request', action: 'allowed', relatedEventId: '+cmd|calc' }),
+      makeEvent({ eventId: 'ev-at', type: 'exception-request', action: 'allowed', relatedEventId: '@evil' }),
+      makeEvent({ eventId: 'ev-minus', type: 'exception-request', action: 'allowed', relatedEventId: '-cmd' }),
+      makeEvent({ eventId: 'ev-tab', type: 'exception-request', action: 'allowed', relatedEventId: '\tcmd' }),
+      makeEvent({ eventId: 'ev-cr', type: 'exception-request', action: 'allowed', relatedEventId: '\rcmd' }),
+      makeEvent({ eventId: 'ev-benign', type: 'paste', action: 'audited', relatedEventId: 'plain, with comma' }),
     ]));
     const csv = await get(base, '/api/events.csv').then((r) => r.text());
-    const row = csv.trimEnd().split('\r\n')[1];
-    assert.ok(row.includes(",'=cmd"), `related_event_id must be neutralized, got: ${row}`);
+    // Column indexes: event_id=0, …, related_event_id=12 in CSV_COLUMNS.
+    const cellOf = (row) => {
+      const parts = [];
+      // Parse respecting quotes so the benign comma cell survives.
+      let cur = '', inQ = false;
+      for (let i = 0; i < row.length; i++) {
+        const ch = row[i];
+        if (inQ) {
+          if (ch === '"' && row[i + 1] === '"') { cur += '"'; i++; }
+          else if (ch === '"') inQ = false;
+          else cur += ch;
+        } else if (ch === '"') inQ = true;
+        else if (ch === ',') { parts.push(cur); cur = ''; }
+        else cur += ch;
+      }
+      parts.push(cur);
+      return parts[12];
+    };
+    // A simple id → row map from the raw text (event_id is column 0).
+    const byId = new Map();
+    for (const row of csv.trimEnd().split('\r\n').slice(1)) {
+      byId.set(row.slice(0, row.indexOf(',')), row);
+    }
+    const quoted = cellOf(byId.get('ev-quoted'));
+    assert.equal(quoted, "'=HYPERLINK(\"http://evil\",\"x\")", 'quoted formula is neutralized');
+    assert.match(cellOf(byId.get('ev-plus')), /^'\+cmd/);
+    assert.match(cellOf(byId.get('ev-at')), /^'@/);
+    assert.match(cellOf(byId.get('ev-minus')), /^'-cmd/);
+    assert.equal(cellOf(byId.get('ev-tab')), "'\tcmd", 'leading tab stripped by spreadsheets, neutralized here');
+    assert.equal(cellOf(byId.get('ev-cr')), "'\rcmd", 'leading CR neutralized');
+    assert.match(cellOf(byId.get('ev-benign')), /^plain, with comma$/, 'benign values keep RFC 4180 quoting');
+    assert.match(cellOf(byId.get('ev-benign')), /,/, 'benign comma value is still quoted, not mangled');
   } finally {
     await stop(server);
   }

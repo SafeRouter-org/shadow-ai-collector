@@ -366,12 +366,18 @@ export function createServer(opts = {}) {
   function csvEscape(v) {
     if (v === null || v === undefined) return '';
     const s = String(v);
-    const quoted = /[",\r\n]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
     // Spreadsheet formula injection: Excel/LibreOffice evaluate cells that
-    // start with =, +, - or @ (and strip leading tabs). The value can only
-    // be a hostname or a validated class key today; the neutralization
-    // covers hand-written DB rows and future columns anyway.
-    return /^[=+\-@\t\r]/.test(quoted) ? `'${quoted}` : quoted;
+    // start with =, +, - or @ (and strip leading tabs). The check runs on
+    // the *raw* value — a value containing a comma/quote/newline gets
+    // RFC-4180-quoted below, and testing the quoted string would see a
+    // leading double-quote and miss the formula inside it. Plain negative
+    // numbers are exempt (Excel treats a bare `-5` as a number, not a
+    // formula), so exports stay sortable/filterable as numbers.
+    const neutral = /^[=+@\t\r]/.test(s) || (/^-/.test(s) && !/^-?\d+(\.\d+)?$/.test(s))
+      ? `'${s}`
+      : s;
+    const quoted = /[",\r\n]/.test(neutral) ? `"${neutral.replaceAll('"', '""')}"` : neutral;
+    return quoted;
   }
 
   async function handleStatic(pathname, req, res) {
