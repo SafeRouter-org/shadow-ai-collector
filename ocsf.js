@@ -101,13 +101,20 @@ export function toOcsf(event) {
     finding.attrs.strong_classes = sortedClasses(event.strongClasses);
   }
   if (event.deviceId) {
-    finding.device = { uid: event.deviceId };
+    // type_id is required whenever a device object is present. The pinned
+    // v1.6.0 dictionary enumerates only 0 Unknown / 99 Other, so the
+    // specific value rides the `type` string: the extension runs in a
+    // browser.
+    finding.device = { uid: event.deviceId, type_id: 99, type: 'browser' };
   }
-  if (event.subject) {
-    finding.user = {
-      ...(event.subject.user !== undefined ? { name: event.subject.user } : {}),
-      ...(event.subject.email !== undefined ? { email_addr: event.subject.email } : {}),
-    };
+  if (event.subject && (event.subject.user !== undefined || event.subject.email !== undefined)) {
+    // The Data Security Finding class has no top-level `user` attribute;
+    // its `actor` object is where the schema puts the person implicated
+    // ("the actor which accessed classified or sensitive data").
+    const user = {};
+    if (event.subject.user !== undefined) user.name = event.subject.user;
+    if (event.subject.email !== undefined) user.email_addr = event.subject.email;
+    finding.actor = { user };
   }
   return finding;
 }

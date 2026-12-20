@@ -124,9 +124,21 @@ wrong class, which SIEMs would not parse. Fixed choices, all documented in
 - The site goes into `resources[0].name` — OCSF has no first-class
   "third-party web app" resource, and endpoint objects would misstate a
   browser paste as a network flow.
+- A known device id goes into `device` with `type_id: 99` ("Other") and
+  `type: "browser"` — the pinned v1.6.0 dictionary enumerates only
+  Unknown/Other for `type_id`, and the specific value rides the `type`
+  string. A user context goes into `actor.user` (the class's schema-correct
+  place for the person implicated — there is no top-level `user`
+  attribute on this class).
 - `attrs` is a **non-standard** extension object carrying `event_type`,
   per-class `classes`, and byte counts. OCSF purists would use `unmapped` or a
   proper extension schema; `attrs` keeps the counts flat and queryable.
+- Every emitted finding is validated in CI against the **pinned OCSF
+  1.6.0 schema** committed under `spec/ocsf/` (class chain, dictionary,
+  categories, referenced objects — provenance and re-pinning in
+  `spec/ocsf/README.md`). Required attributes, enum values, string
+  siblings, the `type_uid` composition, object sub-structure, and the
+  non-standard surface (exactly one: `attrs`) are all checked.
 
 Caveat: this is a pragmatic export for SIEM eyeballing, not a certified OCSF
 producer. If you need strict conformance, transform `attrs` → `unmapped` on
