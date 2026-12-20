@@ -22,7 +22,9 @@ jobs:
           node-version: "22"
       - name: Contract suite, open mode
         run: |
-          SAM_DB=/tmp/open.db SAM_PORT=8791 node server.js &
+          # Open ingest is an explicit contract: the server now refuses to
+          # start unauthenticated unless the deployment opts in.
+          SAM_DB=/tmp/open.db SAM_PORT=8791 SAM_ALLOW_UNAUTHENTICATED_INGEST=true node server.js &
           SRV=$!
           for i in $(seq 1 30); do curl -fsS http://localhost:8791/health >/dev/null 2>&1 && break; sleep 0.2; done
           BASE_URL=http://localhost:8791 node spec/conformance/run.mjs

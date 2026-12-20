@@ -65,7 +65,8 @@ const CSV_COLUMNS = [
  * Create the collector HTTP server (not yet listening).
  *
  * @param {object} [opts]
- * @param {string}   [opts.token]     bearer token; falls back to SAM_TOKEN. Unset ⇒ auth disabled.
+ * @param {string}   [opts.token]     bearer token; falls back to SAM_TOKEN. Unset ⇒ the server refuses to start unless open ingest is opted in.
+ * @param {boolean}  [opts.allowOpenIngest] explicit opt-in to unauthenticated ingest (development); falls back to SAM_ALLOW_UNAUTHENTICATED_INGEST=true.
  * @param {string}   [opts.dbPath]    SQLite file path or ':memory:'; falls back to SAM_DB.
  * @param {number}   [opts.maxDays]   retention window in days; falls back to SAM_MAX_DAYS (default 180, 0 disables).
  * @param {string}   [opts.slackUrl]  falls back to SAM_SLACK_WEBHOOK.
@@ -78,6 +79,13 @@ export function createServer(opts = {}) {
   const token = opt(opts.token, process.env.SAM_TOKEN, '');
   const previousToken = opt(opts.previousToken, process.env.SAM_TOKEN_PREVIOUS, '');
   const adminToken = opt(opts.adminToken, process.env.SAM_ADMIN_TOKEN, '');
+  // Open ingest is an explicit contract, never a default. Without a token,
+  // anyone who can reach the port can submit (and fabricate) events, so a
+  // deployment must say out loud that it wants to run that way.
+  const allowOpenIngest =
+    opts.allowOpenIngest !== undefined
+      ? opts.allowOpenIngest === true
+      : process.env.SAM_ALLOW_UNAUTHENTICATED_INGEST === 'true';
   const dbPath = opt(opts.dbPath, process.env.SAM_DB, './collector.db');
   const maxDays = intOr(opt(opts.maxDays, process.env.SAM_MAX_DAYS, 180), 180);
   const slackUrl = opt(opts.slackUrl, process.env.SAM_SLACK_WEBHOOK, '');
@@ -86,12 +94,27 @@ export function createServer(opts = {}) {
   const publicDir = opts.publicDir || DEFAULT_PUBLIC_DIR;
   const log = opts.log || ((...a) => console.log('[collector]', ...a));
 
+  // Fail closed before touching the database: an accidentally exposed
+  // deployment must not come up accepting events from the whole network.
+  if (!token && !allowOpenIngest) {
+    throw new Error(
+      'refusing to start: no ingest token configured. Set SAM_TOKEN, or set ' +
+        'SAM_ALLOW_UNAUTHENTICATED_INGEST=true to deliberately run without ' +
+        'ingest auth (development only).'
+    );
+  }
+
   const store = openStore(dbPath);
 
   if (!token) {
-    // One startup warning, not per-request noise: the deployment is open
-    // until this is set, and that fact should be visible in the logs.
-    log('ingest auth disabled: set SAM_TOKEN');
+    // Reachable only through the explicit opt-in. One startup warning, not
+    // per-request noise — but it must be impossible to miss in the logs.
+    log(
+      'ingest auth disabled by opt-in (SAM_ALLOW_UNAUTHENTICATED_INGEST=true): ' +
+        'any client that can reach this port can submit events — development only'
+    );
+  } else if (token.length < 16) {
+    log('weak ingest token: use a long random secret (rotate via SAM_TOKEN_PREVIOUS)');
   }
   if (!adminToken) {
     // Fail closed: read APIs answer 403 until an admin token is configured,
@@ -429,11 +452,18 @@ export function createServer(opts = {}) {
 }
 
 // Auto-start when run directly (`node server.js`); importing for tests or
-// embedding does not bind a port.
+// embedding does not bind a port. A config refusal must exit non-zero with
+// an actionable message, not a stack trace.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  let server;
+  try {
+    server = createServer();
+  } catch (err) {
+    console.error(`[collector] ${err.message}`);
+    process.exit(1);
+  }
   const port = intOr(process.env.SAM_PORT, DEFAULT_PORT);
   const host = process.env.SAM_HOST || '127.0.0.1';
-  const server = createServer();
   server.listen(port, host, () => {
     console.log(`[collector] listening on http://${host}:${port}`);
   });

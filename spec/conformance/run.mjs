@@ -10,6 +10,10 @@
  *   BASE_URL=... CONFORMANCE_TOKEN=secret node spec/conformance/run.mjs
  *
  * Auth cases run only when CONFORMANCE_TOKEN is set. CI runs both modes.
+ * The server under test must be started with an ingest token, or with
+ * SAM_ALLOW_UNAUTHENTICATED_INGEST=true for the open-mode leg — open
+ * ingest is an explicit opt-in contract, not a default (the reference
+ * server refuses to start otherwise).
  * Error-body *strings* are intentionally not pinned — statuses and field
  * presence are the contract; copy is free.
  */

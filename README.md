@@ -33,7 +33,8 @@ For local testing the dashboard is at `http://localhost:8787/`.
 
 | Env var             | Default          | Meaning                                             |
 | ------------------- | ---------------- | --------------------------------------------------- |
-| `SAM_TOKEN`         | _(unset)_        | Ingest bearer token for `POST /events`. Unset ⇒ ingest auth disabled (a startup warning is logged). |
+| `SAM_TOKEN`         | _(unset)_        | Ingest bearer token for `POST /events`. Unset ⇒ **the server refuses to start** — unauthenticated ingest must be opted into explicitly (next row), never defaulted. |
+| `SAM_ALLOW_UNAUTHENTICATED_INGEST` | `false` | Development escape hatch: `true` permits starting without `SAM_TOKEN`, with a loud startup warning. Any client that can reach the port can then submit events — never set this on an exposed deployment. |
 | `SAM_TOKEN_PREVIOUS`| _(unset)_        | Second ingest token, accepted alongside `SAM_TOKEN` during rotation; remove it once every device has the new token. |
 | `SAM_ADMIN_TOKEN`   | _(unset)_        | Read-API token (`/api/*`, dashboard data, CSV/OCSF). Unset ⇒ reads fail closed with 403 — never open. |
 | `SAM_HOST`          | `127.0.0.1`      | Listen address. The Docker image sets `SAM_HOST=0.0.0.0`; on a bare host prefer the loopback default and front it with a proxy. |
@@ -161,6 +162,9 @@ what where*), so:
 
 - deploy it **inside the perimeter** — a VLAN or VPN, not the public internet;
 - terminate **TLS in front** of it and keep the bearer token secret;
+- **ingest fails closed**: without `SAM_TOKEN` the server refuses to start;
+  open ingest exists only behind the explicit
+  `SAM_ALLOW_UNAUTHENTICATED_INGEST=true` development opt-in;
 - **rotate the ingest token** without dropping events: set `SAM_TOKEN` to
   the new value and `SAM_TOKEN_PREVIOUS` to the old one, redeploy the new
   token to devices, then remove `SAM_TOKEN_PREVIOUS`. (The agent
@@ -186,3 +190,8 @@ Docker:
 docker build -t saferouter-collector .
 docker run -p 8787:8787 -v collector-data:/data -e SAM_TOKEN=change-me saferouter-collector
 ```
+
+Without `-e SAM_TOKEN=…` the container exits immediately with
+`refusing to start: no ingest token configured` — that is the fail-closed
+default, not a bug. For throwaway local testing only, add
+`-e SAM_ALLOW_UNAUTHENTICATED_INGEST=true`.

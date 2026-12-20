@@ -7,16 +7,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createServer } from '../server.js';
 
 // --- helpers ---------------------------------------------------------------
 
 // Explicit options everywhere so a stray SAM_* env var in the environment
-// cannot flip a test's premise (auth off, no webhooks, retention on).
+// cannot flip a test's premise (no webhooks, retention on). Open ingest is
+// now an explicit opt-in — unauthenticated tests must pass
+// allowOpenIngest: true; token tests pass a token instead.
 async function start(overrides = {}) {
   const server = createServer({
     dbPath: ':memory:',
     token: '',
+    allowOpenIngest: true,
     slackUrl: '',
     teamsUrl: '',
     maxDays: 180,
@@ -208,6 +213,81 @@ test('enforces bearer auth when a token is configured', async () => {
     await stop(server);
   }
 });
+
+// --- startup posture (fail closed) -----------------------------------------
+
+test('refuses to start with no ingest token unless open ingest is opted in', () => {
+  assert.throws(
+    () =>
+      createServer({
+        dbPath: ':memory:',
+        token: '',
+        log: () => {},
+      }),
+    /refusing to start.*SAM_TOKEN/s
+  );
+});
+
+test('open ingest requires the explicit opt-in and warns loudly', async () => {
+  const logs = [];
+  const { server } = await start({
+    log: (...parts) => logs.push(parts.join(' ')),
+  });
+  try {
+    assert.ok(
+      logs.some((l) => /opt-in.*development only/.test(l)),
+      `expected a loud open-ingest warning, got: ${JSON.stringify(logs)}`
+    );
+  } finally {
+    await stop(server);
+  }
+});
+
+test('the opt-in also works through the environment variable', async () => {
+  process.env.SAM_ALLOW_UNAUTHENTICATED_INGEST = 'true';
+  const logs = [];
+  let server;
+  try {
+    server = createServer({ dbPath: ':memory:', token: '', log: (...p) => logs.push(p.join(' ')) });
+    assert.ok(logs.some((l) => /opt-in/.test(l)));
+  } finally {
+    delete process.env.SAM_ALLOW_UNAUTHENTICATED_INGEST;
+    await stop(server);
+  }
+});
+
+test('a short ingest token draws a weak-token warning but starts', async () => {
+  const logs = [];
+  const { server } = await start({
+    token: 'short',
+    log: (...parts) => logs.push(parts.join(' ')),
+  });
+  try {
+    assert.ok(logs.some((l) => /weak ingest token/.test(l)));
+    assert.ok(!logs.some((l) => /opt-in/.test(l)));
+  } finally {
+    await stop(server);
+  }
+});
+
+test('`node server.js` exits non-zero with an actionable message when unconfigured', () => {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  const r = spawnSync(process.execPath, ['server.js'], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 15000,
+    env: {
+      ...process.env,
+      SAM_TOKEN: '',
+      SAM_TOKEN_PREVIOUS: '',
+      SAM_ALLOW_UNAUTHENTICATED_INGEST: '',
+    },
+  });
+  assert.notEqual(r.status, 0, 'unconfigured server must not exit cleanly');
+  assert.match(`${r.stderr}${r.stdout}`, /refusing to start/);
+});
+
+// --- aggregation -----------------------------------------------------------
 
 // --- aggregation -----------------------------------------------------------
 
