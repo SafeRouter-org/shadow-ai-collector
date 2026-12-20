@@ -487,6 +487,56 @@ test('scannedBytes must not exceed bytes', async () => {
   }
 });
 
+test('per-type semantics: appeals link, visits observe, scans ride file submissions', async () => {
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      // An appeal that names its event is the only kind there is.
+      makeEvent({ eventId: 'ok-appeal-link', type: 'exception-request', action: 'blocked', relatedEventId: 'ev-1' }),
+      makeEvent({ eventId: 'bad-appeal-orphan', type: 'exception-request', action: 'blocked' }),
+      // A visit observes navigation: no identifiers on it, ever.
+      makeEvent({ eventId: 'ok-visit', type: 'visit', action: 'allowed', classes: {}, totalIdentifiers: 0 }),
+      makeEvent({ eventId: 'bad-visit-ids', type: 'visit', action: 'allowed', classes: { pan: 1 }, totalIdentifiers: 1 }),
+      // scannedBytes/unscannedFiles describe the on-device file scan;
+      // drop and upload scan files, nothing else does.
+      makeEvent({ eventId: 'ok-dropscan', type: 'drop', bytes: 500, scannedBytes: 400, unscannedFiles: 1 }),
+      makeEvent({ eventId: 'bad-pastescan', scannedBytes: 50 }),
+      makeEvent({ eventId: 'bad-appealscan', type: 'exception-request', action: 'warned', relatedEventId: 'ev-2', unscannedFiles: 2 }),
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 3);
+    assert.equal(body.invalid, 4);
+    const errors = body.errors.map((e) => e.error);
+    assert.match(errors[0], /relatedEventId: required for exception-request/);
+    assert.match(errors[1], /visit: must not carry identifier counts/);
+    assert.match(errors[2], /scannedBytes: only valid on upload and drop events/);
+    assert.match(errors[3], /unscannedFiles: only valid on upload and drop events/);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('empty identity strings are rejected, matching the Rust mirror', async () => {
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      makeEvent({ eventId: 'ok-empty-app', app: '' }), // app falls back to site
+      makeEvent({ eventId: 'bad-empty-link', relatedEventId: '' }),
+      makeEvent({ eventId: 'bad-empty-device', deviceId: '' }),
+      makeEvent({ eventId: 'bad-empty-version', agentVersion: '' }),
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 1);
+    assert.equal(body.invalid, 3);
+    const errors = body.errors.map((e) => e.error);
+    assert.match(errors[0], /relatedEventId: must be a non-empty string/);
+    assert.match(errors[1], /deviceId: must be a non-empty string or null/);
+    assert.match(errors[2], /agentVersion: must be a non-empty string/);
+  } finally {
+    await stop(server);
+  }
+});
+
 test('a batch over the event-count cap is a 413', async () => {
   const { server, base } = await start();
   try {
@@ -632,7 +682,8 @@ test('notifies webhooks only for blocked events and only when configured', async
       makeEvent({ action: 'allowed', site: 'docs.google.com' }),
       makeEvent({ action: 'blocked', site: 'chatgpt.com' }),
       // An appeal of a block is not an enforcement event: it must not page.
-      makeEvent({ type: 'exception-request', action: 'blocked', site: 'chatgpt.com' }),
+      // (It names the event it contests — the validator requires that.)
+      makeEvent({ type: 'exception-request', action: 'blocked', site: 'chatgpt.com', relatedEventId: 'ev-enforced' }),
     ]));
     assert.equal(calls.length, 2, 'one call per configured webhook');
     assert.deepEqual(

@@ -271,7 +271,10 @@ export function validateEvent(raw, now = new Date()) {
   }
 
   if (raw.relatedEventId !== undefined && raw.relatedEventId !== null) {
-    if (typeof raw.relatedEventId !== 'string' || raw.relatedEventId.length > MAX_ID) {
+    if (raw.relatedEventId === '') {
+      // An empty link is no link; the Rust mirror rejects it too.
+      errors.push('relatedEventId: must be a non-empty string');
+    } else if (typeof raw.relatedEventId !== 'string' || raw.relatedEventId.length > MAX_ID) {
       errors.push(`relatedEventId: must be a string of at most ${MAX_ID} chars`);
     } else {
       event.relatedEventId = raw.relatedEventId;
@@ -279,7 +282,9 @@ export function validateEvent(raw, now = new Date()) {
   }
 
   if (raw.deviceId !== undefined && raw.deviceId !== null) {
-    if (typeof raw.deviceId !== 'string' || raw.deviceId.length > MAX_ID) {
+    if (raw.deviceId === '') {
+      errors.push('deviceId: must be a non-empty string or null');
+    } else if (typeof raw.deviceId !== 'string' || raw.deviceId.length > MAX_ID) {
       errors.push(`deviceId: must be a string of at most ${MAX_ID} chars or null`);
     } else {
       event.deviceId = raw.deviceId;
@@ -288,10 +293,31 @@ export function validateEvent(raw, now = new Date()) {
 
   if (raw.agentVersion === undefined || raw.agentVersion === null) {
     event.agentVersion = 'unknown';
+  } else if (raw.agentVersion === '') {
+    errors.push('agentVersion: must be a non-empty string');
   } else if (typeof raw.agentVersion !== 'string') {
     errors.push('agentVersion: must be a string');
   } else {
     event.agentVersion = raw.agentVersion.slice(0, MAX_AGENT_VERSION);
+  }
+
+  // --- per-type semantics (1c-10) ------------------------------------------
+  // The envelope is one shape for five event kinds; these rules pin what
+  // each kind means, so contract drift on either side is rejected here
+  // instead of silently aggregating into wrong numbers. They encode what
+  // the extension's emitters already do (content.js): an appeal always
+  // names the event it contests, a visit observes navigation only, and
+  // only file submissions — drop and upload — are scanned on-device.
+  if (event.type === 'exception-request' && !event.relatedEventId) {
+    errors.push('relatedEventId: required for exception-request');
+  }
+  if (event.type === 'visit' && event.totalIdentifiers !== 0) {
+    errors.push('visit: must not carry identifier counts');
+  }
+  for (const key of ['scannedBytes', 'unscannedFiles']) {
+    if (event[key] !== undefined && event.type !== 'upload' && event.type !== 'drop') {
+      errors.push(`${key}: only valid on upload and drop events`);
+    }
   }
 
   // --- subject (managed-policy identity, may appear later) -----------------

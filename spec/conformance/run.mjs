@@ -225,6 +225,44 @@ const cases = [
     expect: { status: 200, json: { accepted: 0, invalid: 3 }, requireKeys: RESPONSE_KEYS },
   },
   {
+    name: 'per-type semantics: appeals link, visits observe, scans ride file submissions',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          // An appeal names the event it contests; an orphan appeal cannot
+          // be correlated and is rejected.
+          { ...ev('conf-c20-appeal'), type: 'exception-request', action: 'blocked', relatedEventId: 'conf-c20-orig' },
+          { ...ev('conf-c20-orphan'), type: 'exception-request', action: 'blocked' },
+          // A visit observes navigation: no identifier counts on it.
+          { ...ev('conf-c20-visit'), type: 'visit', action: 'allowed', classes: {}, totalIdentifiers: 0, strongIdentifiers: 0 },
+          { ...ev('conf-c20-visitids'), type: 'visit', action: 'allowed', classes: { pan: 1 }, totalIdentifiers: 1, strongIdentifiers: 0 },
+          // The scan fields describe the on-device file scan: valid on the
+          // file-carrying types (drop, upload), drift anywhere else.
+          { ...ev('conf-c20-dropscan'), type: 'drop', bytes: 500, scannedBytes: 400, unscannedFiles: 1 },
+          { ...ev('conf-c20-pastescan'), scannedBytes: 50 },
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 3, invalid: 3 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'empty identity strings are rejected (mirror parity)',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          { ...ev('conf-c20-emptyapp'), app: '' }, // app may be empty: falls back to site
+          { ...ev('conf-c20-emptylink'), relatedEventId: '' },
+          { ...ev('conf-c20-emptydev'), deviceId: '' },
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 1, invalid: 2 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
     name: 'a CORS preflight is answered without auth',
     req: { method: 'OPTIONS', path: '/events' },
     expect: { status: 204, cors: true },
