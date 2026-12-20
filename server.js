@@ -19,6 +19,7 @@ import { timingSafeEqual } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openStore } from './store.js';
 import { validateEvent, ACTIONS, EVENT_TYPES } from './validate.js';
+import { createRateLimiter, rateKey, RATE_EVENTS } from './ratelimit.js';
 import { notifyWebhooks } from './alerts.js';
 import { toOcsf } from './ocsf.js';
 
@@ -98,6 +99,9 @@ export function createServer(opts = {}) {
   const fetchImpl = opts.fetchImpl || ((...a) => fetch(...a));
   const publicDir = opts.publicDir || DEFAULT_PUBLIC_DIR;
   const log = opts.log || ((...a) => console.log('[collector]', ...a));
+  // Per-key fixed-window event rate limit (1c-11; the Rust collector's
+  // design). Injectable so tests can drive exact budget arithmetic.
+  const rateLimiter = opts.rateLimiter || createRateLimiter();
 
   // Fail closed before touching the database: an accidentally exposed
   // deployment must not come up accepting events from the whole network.
@@ -288,8 +292,20 @@ export function createServer(opts = {}) {
       }
     }
 
-    const stored = store.insertEvents(valid);
-    if (stored.errors.length > 0) {
+    // Rate limit AFTER per-event validation and BEFORE storage (the Rust
+    // collector's order, mirrored): only events that would actually be
+    // written consume budget, and a rejected batch consumes nothing — a
+    // too-big batch must not poison the window for the next legitimate
+    // flush. The key is the presented token's digest, so a device still on
+    // the previous token has its own bucket; open ingest shares one.
+    const rateKeyUsed = rateKey(bearerOf(req) || '');
+    if (!rateLimiter.allow(rateKeyUsed, valid.length)) {
+      store.bumpCounter('rate_limited_batches');
+      res.setHeader('retry-after', String(rateLimiter.retryAfter(rateKeyUsed)));
+      return sendJson(res, 429, { error: `rate limited: max ${RATE_EVENTS} events per key per minute` });
+    }
+
+    const stored = store.insertEvents(valid);    if (stored.errors.length > 0) {
       invalid += stored.errors.length;
       for (const e of stored.errors) {
         if (errors.length < MAX_ERRORS_REPORTED) errors.push(e);
@@ -484,6 +500,14 @@ export function createServer(opts = {}) {
       else res.destroy();
     });
   });
+
+  // Explicit server timeouts (1c-11): node's defaults are generous to a
+  // fault (a 5-minute request timeout) for a service whose requests are
+  // ≤1 MiB ingest posts and small reads, and a slow client should not hold
+  // a socket for minutes.
+  server.headersTimeout = 10_000; // 10s to receive the request headers
+  server.requestTimeout = 30_000; // 30s for the whole request/response
+  server.keepAliveTimeout = 5_000;
 
   // --- lifecycle hooks (tests + graceful shutdown) -------------------------
   server.store = store;

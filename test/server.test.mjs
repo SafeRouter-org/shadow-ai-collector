@@ -10,6 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createServer } from '../server.js';
+import { RATE_EVENTS, RATE_WINDOW_MS, createRateLimiter, rateKey } from '../ratelimit.js';
 
 // --- helpers ---------------------------------------------------------------
 
@@ -1133,4 +1134,72 @@ test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', as
   const listed = store.listEvents({});
   assert.equal(listed.find((e) => e.eventId === 'legacy-1').strongClasses, undefined, 'legacy rows carry no split');
   store.close();
+});
+
+// ---- 1c-11: per-key rate limits (the Rust collector's design, upstream) --
+
+test('the rate limiter counts events per key; rejections consume nothing', () => {
+  const rl = createRateLimiter();
+  // Half the budget is spent.
+  assert.equal(rl.allow('k', RATE_EVENTS / 2), true);
+  // A too-big batch is rejected and consumes nothing: the window is not
+  // poisoned for the next legitimate flush (the add-then-check limiter
+  // would be).
+  assert.equal(rl.allow('k', RATE_EVENTS), false);
+  assert.equal(rl.allow('k', RATE_EVENTS / 2), true); // budget now exactly full
+  assert.equal(rl.allow('k', 1), false); // the next event waits for the window
+  // Retry-After is a sane ceiling for the remaining window.
+  const retry = rl.retryAfter('k');
+  assert.ok(retry >= 1 && retry <= RATE_WINDOW_MS / 1000, `retryAfter=${retry}`);
+  // A different key is unaffected.
+  assert.equal(rl.allow('other', RATE_EVENTS), true);
+});
+
+test('rate limiting rejects the batch that crosses the window with a 429 + Retry-After', async () => {
+  const { server, base } = await start({ adminToken: 'adm' });
+  try {
+    // A full window's worth of events: the documented client buffer is 500,
+    // so a max-size flush must always fit.
+    const full = [];
+    for (let i = 0; i < RATE_EVENTS; i++) full.push(makeEvent({ eventId: `rl-full-${i}` }));
+    const first = await post(base, '/events', envelope(full));
+    assert.equal((await first.json()).accepted, RATE_EVENTS);
+
+    // The next event waits for the window: 429, Retry-After set, nothing
+    // stored (the window holds exactly the first batch).
+    const second = await post(base, '/events', envelope([makeEvent({ eventId: 'rl-next' })]));
+    assert.equal(second.status, 429);
+    const retry = second.headers.get('retry-after');
+    assert.ok(retry !== null && /^\d+$/.test(retry) && Number(retry) >= 1, `retry-after=${retry}`);
+    const body = await second.json();
+    assert.match(body.error, /rate limited: max 500 events per key per minute/);
+    // The rejected event must not have been written: the store holds only
+    // the first batch's ids.
+    const listed = await (await get(base, '/api/events')).json();
+    assert.ok(Array.isArray(listed) && !listed.some((e) => e.eventId === 'rl-next'), 'the rejected event is not stored');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('the rate key is the presented token, not the configured one', () => {
+  // Rotation: a device still on the previous token has its own bucket —
+  // and the digest, not the raw token, is the key (logs must not leak it).
+  assert.equal(rateKey(''), 'open');
+  assert.notEqual(rateKey('secret-token'), 'secret-token');
+  assert.equal(rateKey('a'), rateKey('a'));
+  assert.notEqual(rateKey('a'), rateKey('b'));
+});
+
+test('server timeouts are explicit, not node defaults', async () => {
+  const { server } = await start();
+  try {
+    // 1c-11: a service whose requests are <=1 MiB posts should not inherit
+    // node's 5-minute request timeout.
+    assert.equal(server.requestTimeout, 30_000);
+    assert.equal(server.headersTimeout, 10_000);
+    assert.equal(server.keepAliveTimeout, 5_000);
+  } finally {
+    await stop(server);
+  }
 });

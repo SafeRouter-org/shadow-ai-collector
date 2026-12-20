@@ -41,6 +41,17 @@ info:
     - **Auth.** When the deployment configures a token, requests without
       the right `Authorization: Bearer` get 401; when unconfigured the
       deployment is open and the collector warns at startup.
+    - **Rate limits.** A fixed window of 500 events per key per minute
+      (the documented client buffer — a max-size flush always fits) with
+      `429` + `Retry-After` (seconds, ceiling) when a batch would cross
+      it. The key is the presented token, so a device still on the
+      previous token during rotation has its own bucket. The gate sits
+      after per-event validation and before storage: only events that
+      would be written consume budget, and a rejected batch consumes
+      nothing — a too-big flush must not poison the window for the next
+      legitimate one. 429 joins the auth/configuration side of the 4xx
+      split above: agents pause (queue kept) and retry after
+      Retry-After, never dead-letter.
     - **Tolerated shapes.** The canonical body is
       `{schemaVersion, events: [...]}`; a bare single event object is
       accepted because hand-rolled reporters get this wrong constantly.
@@ -79,6 +90,19 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '413':
           description: Body exceeds the 1 MiB ceiling.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '429':
+          description: |
+            The batch would cross the per-key window (500 events per
+            presented token per minute). Nothing from this batch was
+            stored and nothing consumed budget. `Retry-After` carries
+            whole seconds until the window rolls.
+          headers:
+            Retry-After:
+              description: Seconds until the current window rolls (ceiling).
+              schema: { type: integer, minimum: 0 }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
