@@ -191,6 +191,40 @@ const cases = [
     expect: { status: 200, json: { accepted: 0, invalid: 3 }, requireKeys: RESPONSE_KEYS },
   },
   {
+    name: 'a valid per-class strong split (strongClasses) is accepted',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          // Split consistent with the event-level total: accepted.
+          { ...ev('conf-c19-split'), classes: { pan: 2, email: 1 }, strongClasses: { pan: 1, email: 1 }, strongIdentifiers: 2 },
+          // Split alone is enough: strongIdentifiers derives from it.
+          { ...ev('conf-c19-derive'), classes: { aadhaar: 2 }, totalIdentifiers: 2, strongClasses: { aadhaar: 2 }, strongIdentifiers: 2 },
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 2, invalid: 0 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'an inconsistent per-class strong split is rejected per event',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          // Key not present in classes.
+          { ...ev('conf-c19-ghost'), classes: { pan: 2 }, strongClasses: { email: 1 } },
+          // Strong count above the class count.
+          { ...ev('conf-c19-over'), classes: { pan: 2 }, strongClasses: { pan: 3 } },
+          // Split disagrees with the event-level total.
+          { ...ev('conf-c19-mismatch'), classes: { pan: 2 }, strongClasses: { pan: 1 }, strongIdentifiers: 2 },
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 0, invalid: 3 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
     name: 'a CORS preflight is answered without auth',
     req: { method: 'OPTIONS', path: '/events' },
     expect: { status: 204, cors: true },

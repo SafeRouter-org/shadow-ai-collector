@@ -97,6 +97,9 @@ export function toOcsf(event) {
   if (event.strongIdentifiers !== undefined) {
     finding.attrs.strong_identifiers = event.strongIdentifiers;
   }
+  if (event.strongClasses !== undefined) {
+    finding.attrs.strong_classes = sortedClasses(event.strongClasses);
+  }
   if (event.deviceId) {
     finding.device = { uid: event.deviceId };
   }

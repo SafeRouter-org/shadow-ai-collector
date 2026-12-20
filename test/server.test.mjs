@@ -313,29 +313,50 @@ test('aggregates stats correctly for a crafted mix', async () => {
         strongIdentifiers: 1,
         deviceId: 'd3',
       }),
+      // 1c-2: a multi-class event WITH the per-class split must contribute
+      // its strong counts once per class, not once per class occurrence.
+      makeEvent({
+        ts: now.toISOString(),
+        action: 'warned',
+        classes: { pan: 2, email: 1 },
+        strongClasses: { pan: 1, email: 1 },
+        deviceId: 'd4',
+      }),
+      // 1c-2 legacy fallback: a SINGLE-class event without the split still
+      // attributes its event-level strong total to its one class.
+      makeEvent({
+        ts: now.toISOString(),
+        action: 'allowed',
+        classes: { aadhaar: 1 },
+        strongIdentifiers: 1,
+        deviceId: 'd5',
+      }),
     ]));
 
     const stats = await (await get(base, `/api/stats?days=7`)).json();
-    assert.deepEqual(stats.totals, { events: 4, blocked: 2, devices: 3 });
-    assert.deepEqual(stats.last24h, { events: 2, blocked: 1 }, '48h-old events stay out of the 24h window');
-    assert.deepEqual(stats.last7d, { events: 4, blocked: 2, devices: 3 });
+    assert.deepEqual(stats.totals, { events: 6, blocked: 2, devices: 5 });
+    assert.deepEqual(stats.last24h, { events: 4, blocked: 1 }, '48h-old events stay out of the 24h window');
+    assert.deepEqual(stats.last7d, { events: 6, blocked: 2, devices: 5 });
 
     assert.deepEqual(stats.byDay, [
       { day: twoDaysAgo.toISOString().slice(0, 10), events: 2, blocked: 1 },
-      { day: now.toISOString().slice(0, 10), events: 2, blocked: 1 },
+      { day: now.toISOString().slice(0, 10), events: 4, blocked: 1 },
     ]);
 
     assert.deepEqual(stats.bySite, [
-      { site: 'chatgpt.com', events: 3, blocked: 2, topClass: 'aadhaar' },
+      { site: 'chatgpt.com', events: 5, blocked: 2, topClass: 'aadhaar' },
       { site: 'gemini.google.com', events: 1, blocked: 0, topClass: 'aadhaar' },
     ]);
 
-    // `strong` sums the event-level total over events containing the class:
-    // only the gemini event declared strongIdentifiers.
+    // Per-class strong (1c-2): the multi-class gemini event carries NO
+    // per-class split, so its event-level strong 1 contributes nothing to
+    // either class row (the old code counted it into both); the split
+    // event's pan/email counts land on their own rows; the single-class
+    // legacy event's total attributes to its only class.
     assert.deepEqual(stats.byClass, [
-      { klass: 'aadhaar', events: 2, strong: 1 },
-      { klass: 'pan', events: 2, strong: 1 },
-      { klass: 'email', events: 1, strong: 0 },
+      { klass: 'aadhaar', events: 3, strong: 1 },
+      { klass: 'pan', events: 3, strong: 1 },
+      { klass: 'email', events: 2, strong: 1 },
     ]);
   } finally {
     await stop(server);
@@ -975,4 +996,90 @@ test('CSV neutralizes spreadsheet formula injection', async () => {
   } finally {
     await stop(server);
   }
+});
+
+// --- 1c-2: per-class strong counts (strongClasses) --------------------------
+
+test('strongClasses round-trip: stored, listed, and exported per class', async () => {
+  const { server, base } = await start();
+  try {
+    const ev = makeEvent({ classes: { pan: 2, email: 1 }, strongClasses: { pan: 1, email: 1 } });
+    const res = await post(base, '/events', envelope([ev]));
+    assert.equal(res.status, 200, await res.text());
+
+    const listed = await (await get(base, '/api/events')).json();
+    assert.equal(listed.length, 1);
+    assert.deepEqual(listed[0].strongClasses, { pan: 1, email: 1 }, 'the split survives the store');
+
+    const findings = await (await get(base, '/api/ocsf?days=7')).json();
+    assert.deepEqual(findings[0].attrs.strong_classes, { email: 1, pan: 1 }, 'the split rides in the OCSF export');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('strongClasses validation: subset, bounds, and total agreement', async () => {
+  const { server, base } = await start();
+  try {
+    // Per-event validation failures ride in the 200 response as
+    // invalid/errors — the batch contract (only an envelope/schema breach
+    // is a 400).
+    const bad = async (overrides, message) => {
+      const res = await post(base, '/events', envelope([makeEvent(overrides)]));
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.invalid, 1, JSON.stringify(body));
+      assert.match(body.errors[0].error, message);
+    };
+    await bad({ classes: { pan: 2 }, strongClasses: { email: 1 } }, /strongClasses\.email: not present in classes/);
+    await bad({ classes: { pan: 2 }, strongClasses: { pan: 3 } }, /strongClasses\.pan: must not exceed the class count \(2\)/);
+    await bad({ classes: { pan: 2 }, strongClasses: { pan: 1 }, strongIdentifiers: 2 }, /strongClasses: sum \(1\) does not match strongIdentifiers \(2\)/);
+    await bad({ classes: { pan: 2 }, strongClasses: { pan: 'x' } }, /strongClasses\.pan: must be a non-negative integer/);
+
+    // Derived total: the split alone is enough.
+    const res = await post(base, '/events', envelope([makeEvent({ classes: { pan: 2 }, strongClasses: { pan: 1 } })]));
+    assert.equal(res.status, 200, await res.text());
+    const listed = await (await get(base, '/api/events')).json();
+    assert.equal(listed[0].strongIdentifiers, 1, 'strongIdentifiers derives from the split');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', async () => {
+  // Build a v1-shape store by hand (no strong_classes column), reopen it
+  // through openStore, and confirm the migration plus the legacy
+  // single-class attribution rule.
+  const { DatabaseSync } = await import('node:sqlite');
+  const path = `${process.env.TMPDIR || '/tmp'}/sr-migrate-${randomUUID()}.db`;
+  const old = new DatabaseSync(path);
+  old.exec(`CREATE TABLE events (
+    event_id TEXT PRIMARY KEY, schema_version INTEGER NOT NULL, ts TEXT NOT NULL,
+    site TEXT NOT NULL, app TEXT NOT NULL, type TEXT NOT NULL, action TEXT NOT NULL,
+    classes TEXT NOT NULL, total_identifiers INTEGER NOT NULL, strong_identifiers INTEGER,
+    bytes INTEGER NOT NULL, scanned_bytes INTEGER, unscanned_files INTEGER,
+    related_event_id TEXT, device_id TEXT, agent_version TEXT NOT NULL, subject TEXT,
+    received_at TEXT NOT NULL)`);
+  old.prepare(`INSERT INTO events VALUES (?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+    'legacy-1', '2026-12-19T00:00:00.000Z', 'chatgpt.com', 'ChatGPT', 'paste', 'blocked',
+    JSON.stringify({ aadhaar: 1 }), 1, 1, 100, null, null, null, 'dev', '0.4.0', null, '2026-12-19T00:00:00.000Z'
+  );
+  old.close();
+
+  const { openStore } = await import('../store.js');
+  const store = openStore(path);
+  store.insertEvents([makeEvent({
+    ts: '2026-12-20T00:00:00.000Z',
+    classes: { pan: 2, email: 1 },
+    strongClasses: { pan: 1, email: 1 },
+  })]);
+  const stats = store.stats(7);
+  assert.deepEqual(stats.byClass, [
+    { klass: 'aadhaar', events: 1, strong: 1 },
+    { klass: 'email', events: 1, strong: 1 },
+    { klass: 'pan', events: 1, strong: 1 },
+  ]);
+  const listed = store.listEvents({});
+  assert.equal(listed.find((e) => e.eventId === 'legacy-1').strongClasses, undefined, 'legacy rows carry no split');
+  store.close();
 });

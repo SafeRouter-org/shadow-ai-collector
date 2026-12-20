@@ -54,7 +54,13 @@
     "strongIdentifiers": {
       "type": "integer",
       "minimum": 0,
-      "description": "How many matches are strong (check-digit valid, specific shape, or vouched by nearby context). Optional triage signal; enforcement counts all matches either way."
+      "description": "How many matches are strong (check-digit valid, specific shape, or vouched by nearby context). Optional triage signal; enforcement counts all matches either way. When strongClasses is present, this defaults to its sum; when both are present they must agree."
+    },
+    "strongClasses": {
+      "type": "object",
+      "maxProperties": 64,
+      "additionalProperties": { "type": "integer", "minimum": 0 },
+      "description": "Per-class split of strongIdentifiers (strongClasses[k] <= classes[k], keys a subset of classes). Lets the collector aggregate strong counts per class without double-counting multi-class events; sum must equal strongIdentifiers when both are present. Optional — legacy reporters without it aggregate under the single-class fallback."
     },
     "bytes": {
       "type": "integer",

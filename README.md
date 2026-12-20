@@ -78,7 +78,9 @@ Event fields accepted (unknown fields are dropped): `eventId`, `ts` (invalid or
 missing is coerced to server time), `site`, `app`, `type`
 (`paste|drop|upload|visit|exception-request`), `action`
 (`allowed|audited|warned|blocked`), `classes` (class → count), `totalIdentifiers`,
-`strongIdentifiers`, `bytes`, `scannedBytes`, `unscannedFiles`, `relatedEventId`,
+`strongIdentifiers`, `strongClasses` (optional per-class split of the strong
+count; sum must equal `strongIdentifiers` when both are present), `bytes`,
+`scannedBytes`, `unscannedFiles`, `relatedEventId`,
 `deviceId`, `agentVersion`, `subject {user, email}`.
 
 ## The contract (`spec/`)
@@ -155,9 +157,12 @@ prompts for the admin token and keeps it in sessionStorage. Refreshes every
   not evidence-grade audit**.
 - **No TLS.** Put a reverse proxy (Caddy/nginx) in front; the extension can
   only send tokens it trusts to an `https://` endpoint in practice.
-- **The `strong` column is approximate.** Events carry one strong-identifier
-  total, not per-class counts, so `byClass.strong` sums it over events
-  containing the class — triage signal, not attribution.
+- **The `strong` column is approximate for old events.** Since 1c-2 events
+  may carry `strongClasses`, the per-class split, which `byClass.strong`
+  sums exactly. Events without the split keep the event-level total out of
+  class rows unless the event has exactly one class (where the attribution
+  is unambiguous); a multi-class legacy event's strong total stays at the
+  event level rather than being counted into every class row.
 - Webhook alerts are fire-and-forget with no retries; the next blocked batch
   re-notifies anyway, and retry storms are worse than a missed duplicate.
 

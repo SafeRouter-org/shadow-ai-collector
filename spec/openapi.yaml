@@ -163,6 +163,10 @@ components:
           additionalProperties: { type: number, minimum: 0 }
         totalIdentifiers: { type: integer, minimum: 0 }
         strongIdentifiers: { type: integer, minimum: 0 }
+        strongClasses:
+          type: object
+          maxProperties: 64
+          additionalProperties: { type: integer, minimum: 0 }
         bytes: { type: integer, minimum: 0 }
         scannedBytes: { type: integer, minimum: 0 }
         unscannedFiles: { type: integer, minimum: 0 }

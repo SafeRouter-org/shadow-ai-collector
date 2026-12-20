@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS events (
   type               TEXT NOT NULL,         -- paste|drop|upload|visit|exception-request
   action             TEXT NOT NULL,         -- allowed|audited|warned|blocked
   classes            TEXT NOT NULL,         -- JSON object { class -> count }
+  strong_classes     TEXT,                  -- JSON { class -> strong count }; NULL on legacy rows
   total_identifiers  INTEGER NOT NULL,
   strong_identifiers INTEGER,               -- NULL when the reporter did not send it
   bytes              INTEGER NOT NULL,
@@ -37,6 +38,10 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_events_site ON events(site);
 CREATE INDEX IF NOT EXISTS idx_events_action ON events(action);
 
+-- v1 stores predate the per-class strong split (1c-2): add the column
+-- without touching existing rows, which keep NULL and aggregate under the
+-- legacy single-class rule.
+
 -- Invalid/rejected counters: the number of dropped events is itself
 -- compliance-relevant (a reporter silently losing everything is a finding),
 -- so it is persisted rather than kept in process memory.
@@ -48,10 +53,10 @@ CREATE TABLE IF NOT EXISTS counters (
 
 const INSERT_SQL = `
 INSERT INTO events (
-  event_id, schema_version, ts, site, app, type, action, classes,
+  event_id, schema_version, ts, site, app, type, action, classes, strong_classes,
   total_identifiers, strong_identifiers, bytes, scanned_bytes, unscanned_files,
   related_event_id, device_id, agent_version, subject, received_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(event_id) DO NOTHING
 `;
 
@@ -73,6 +78,12 @@ export function openStore(path) {
   db.exec('PRAGMA synchronous = FULL');
   db.exec('PRAGMA busy_timeout = 5000');
   db.exec(SCHEMA);
+  // Migration for stores created before strong_classes existed (CREATE
+  // TABLE IF NOT EXISTS will not add the column to an existing table).
+  const columns = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
+  if (!columns.includes('strong_classes')) {
+    db.exec('ALTER TABLE events ADD COLUMN strong_classes TEXT');
+  }
 
   const insert = db.prepare(INSERT_SQL);
 
@@ -95,6 +106,7 @@ export function openStore(path) {
             e.type,
             e.action,
             JSON.stringify(e.classes || {}),
+            e.strongClasses === undefined ? null : JSON.stringify(e.strongClasses),
             e.totalIdentifiers ?? 0,
             e.strongIdentifiers === undefined ? null : e.strongIdentifiers,
             e.bytes ?? 0,
@@ -188,16 +200,44 @@ export function openStore(path) {
         topClass.set(row.site, { n: row.n, klass: row.klass });
       }
     }
+    // Per-class strong counts (1c-2): the reporter's per-class split is the
+    // truth. Legacy rows without it must NOT contribute their event-level
+    // strong total to every class row — a multi-class event would be counted
+    // once per class. The single-class case is unambiguous, so those rows
+    // still attribute the event-level count; a multi-class legacy event
+    // stays strong=0 at class level (under-reported there, never inflated;
+    // the event-level total remains visible in exports).
+    const strongSplit = db
+      .prepare(
+        `SELECT j.key AS klass, COALESCE(SUM(j.value), 0) AS n
+         FROM events e, json_each(COALESCE(e.strong_classes, '{}')) j
+         WHERE e.ts >= ? GROUP BY klass`
+      )
+      .all(since);
+    const legacyStrong = db
+      .prepare(
+        `SELECT j.key AS klass, COALESCE(SUM(e.strong_identifiers), 0) AS n
+         FROM events e, json_each(e.classes) j
+         WHERE e.ts >= ? AND e.strong_classes IS NULL AND e.strong_identifiers IS NOT NULL
+           AND (SELECT COUNT(*) FROM json_each(e.classes)) = 1
+         GROUP BY klass`
+      )
+      .all(since);
+    const strongByClass = new Map();
+    for (const r of strongSplit) strongByClass.set(r.klass, r.n);
+    for (const r of legacyStrong) {
+      strongByClass.set(r.klass, (strongByClass.get(r.klass) || 0) + r.n);
+    }
     const byClass = db
       .prepare(
         `SELECT j.key AS klass,
-                COUNT(*) AS events,
-                COALESCE(SUM(e.strong_identifiers), 0) AS strong
+                COUNT(*) AS events
          FROM events e, json_each(e.classes) j
          WHERE e.ts >= ?
          GROUP BY klass ORDER BY events DESC, klass ASC`
       )
-      .all(since);
+      .all(since)
+      .map((r) => ({ klass: r.klass, events: r.events, strong: strongByClass.get(r.klass) || 0 }));
 
     return {
       windowDays: days,
@@ -348,6 +388,7 @@ function rowToEvent(r) {
     receivedAt: r.received_at,
   };
   if (r.strong_identifiers !== null) event.strongIdentifiers = r.strong_identifiers;
+  if (r.strong_classes !== null) event.strongClasses = safeJson(r.strong_classes, undefined);
   if (r.scanned_bytes !== null) event.scannedBytes = r.scanned_bytes;
   if (r.unscanned_files !== null) event.unscannedFiles = r.unscanned_files;
   if (r.related_event_id !== null) event.relatedEventId = r.related_event_id;

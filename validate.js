@@ -193,6 +193,63 @@ export function validateEvent(raw, now = new Date()) {
     else event[key] = v;
   }
 
+  // --- strongClasses: per-class strong counts (1c-2) -----------------------
+  // The engine knows which matched identifiers are strong *per class*; an
+  // event-level strongIdentifiers alone cannot be split back apart, which
+  // made per-class aggregation double-count multi-class events. Optional:
+  // reporters without it aggregate under the store's legacy rule (event
+  // level counts attributed to class rows only for single-class events).
+  if (raw.strongClasses !== undefined && raw.strongClasses !== null) {
+    if (!isPlainObject(raw.strongClasses)) {
+      errors.push('strongClasses: must be an object of class-name → count');
+    } else {
+      const keys = Object.keys(raw.strongClasses);
+      if (keys.length > MAX_CLASS_KEYS) {
+        errors.push(`strongClasses: too many keys (max ${MAX_CLASS_KEYS})`);
+      } else {
+        const strongClasses = {};
+        let bad = false;
+        for (const k of keys) {
+          const v = raw.strongClasses[k];
+          if (!isNonNegativeInteger(v)) {
+            errors.push(`strongClasses.${k}: must be a non-negative integer`);
+            bad = true;
+            break;
+          }
+          if (!CLASS_KEY_RE.test(k)) {
+            errors.push(`strongClasses.${k}: must be a lowercase class name (letters, digits, _ -)`);
+            bad = true;
+            break;
+          }
+          // Every strong class is by definition a counted class.
+          if (!event.classes || !(k in event.classes)) {
+            errors.push(`strongClasses.${k}: not present in classes`);
+            bad = true;
+            break;
+          }
+          if (v > event.classes[k]) {
+            errors.push(`strongClasses.${k}: must not exceed the class count (${event.classes[k]})`);
+            bad = true;
+            break;
+          }
+          strongClasses[k] = v;
+        }
+        if (!bad) {
+          const strongSum = Object.values(strongClasses).reduce((n, v) => n + v, 0);
+          if (event.strongIdentifiers === undefined) {
+            // Derived, not required: a reporter that carries the split need
+            // not repeat the total (same rule as totalIdentifiers).
+            event.strongIdentifiers = strongSum;
+          } else if (strongSum !== event.strongIdentifiers) {
+            errors.push(`strongClasses: sum (${strongSum}) does not match strongIdentifiers (${event.strongIdentifiers})`);
+            bad = true;
+          }
+          if (!bad) event.strongClasses = strongClasses;
+        }
+      }
+    }
+  }
+
   // Subset invariants: a "strong" count above the total, or scanned bytes
   // above the payload, is not an event — it is a broken or lying reporter.
   if (event.strongIdentifiers !== undefined && event.totalIdentifiers !== undefined
