@@ -9,7 +9,8 @@
   "scripts": {
     "start": "node server.js",
     "test": "node --test",
-    "test:conformance": "node spec/conformance/run.mjs"
+    "test:conformance": "node spec/conformance/run.mjs",
+    "test:spec": "node spec/check.mjs"
   },
   "engines": {
     "node": ">=22.13"

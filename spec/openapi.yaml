@@ -45,11 +45,6 @@ info:
       `{schemaVersion, events: [...]}`; a bare single event object is
       accepted because hand-rolled reporters get this wrong constantly.
       An empty `events` array is a valid no-op batch.
-components:
-  securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
 paths:
   /events:
     post:
@@ -87,7 +82,6 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
-  /events:
     options:
       summary: CORS preflight
       description: |
@@ -125,6 +119,10 @@ paths:
                 properties:
                   ok: { const: true }
 components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
   schemas:
     EventEnvelope:
       type: object
