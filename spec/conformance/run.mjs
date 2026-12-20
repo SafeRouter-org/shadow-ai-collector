@@ -1,0 +1,241 @@
+#!/usr/bin/env node
+/*
+ * Conformance runner — SafeRouter collector ingest contract, v1.
+ *
+ * Black-box: only HTTP is spoken, so it certifies any implementation
+ * (Node reference, Rust stack collector, future ports) against the same
+ * goldens. Stdlib only.
+ *
+ *   BASE_URL=http://localhost:8787 node spec/conformance/run.mjs
+ *   BASE_URL=... CONFORMANCE_TOKEN=secret node spec/conformance/run.mjs
+ *
+ * Auth cases run only when CONFORMANCE_TOKEN is set. CI runs both modes.
+ * Error-body *strings* are intentionally not pinned — statuses and field
+ * presence are the contract; copy is free.
+ */
+
+const BASE = (process.env.BASE_URL || '').replace(/\/+$/, '');
+const TOKEN = process.env.CONFORMANCE_TOKEN || '';
+
+if (!BASE) {
+  console.error('usage: BASE_URL=http://localhost:8787 node spec/conformance/run.mjs');
+  process.exit(2);
+}
+
+const AUTH = { Authorization: `Bearer ${TOKEN}` };
+const HEADERS = TOKEN ? AUTH : {};
+
+// Unique eventIds per case; the runner is safe to re-run only against a
+// fresh database, which is how CI uses it.
+const ev = (id) => ({
+  schemaVersion: 1,
+  eventId: id,
+  ts: '2026-12-20T09:14:03.120Z',
+  site: 'chatgpt.com',
+  app: 'ChatGPT',
+  type: 'paste',
+  action: 'warned',
+  classes: { pan: 2, email: 1 },
+  totalIdentifiers: 3,
+  strongIdentifiers: 3,
+  bytes: 184320,
+  agentVersion: '0.5.0',
+});
+
+const RESPONSE_KEYS = ['accepted', 'duplicates', 'invalid', 'errors'];
+
+const cases = [
+  {
+    name: 'health reports ok',
+    req: { method: 'GET', path: '/health' },
+    expect: { status: 200, json: { ok: true } },
+  },
+  {
+    name: 'GET /events is a 405 (POST only)',
+    req: { method: 'GET', path: '/events' },
+    expect: { status: 405, hasError: true },
+  },
+  {
+    name: 'a valid batch is accepted',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { schemaVersion: 1, events: [ev('conf-c3-a'), ev('conf-c3-b')] },
+    },
+    expect: { status: 200, json: { accepted: 2, duplicates: 0, invalid: 0, errors: [] }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'a duplicate eventId inside one batch counts once',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { schemaVersion: 1, events: [ev('conf-c4-x'), ev('conf-c4-x')] },
+    },
+    expect: { status: 200, json: { accepted: 1, duplicates: 1 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'a replayed batch is entirely duplicates',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { schemaVersion: 1, events: [ev('conf-c3-a'), ev('conf-c3-b')] },
+    },
+    expect: { status: 200, json: { accepted: 0, duplicates: 2 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'invalid events are rejected per event, valid ones still stored',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          ev('conf-c6-ok'),
+          { ...ev('conf-c6-bad1'), eventId: '' }, // empty id
+          { ...ev('conf-c6-bad2'), type: 'screenshot' }, // unknown type
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 1, invalid: 2 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'a bare single event is tolerated',
+    req: { method: 'POST', path: '/events', headers: HEADERS, body: ev('conf-c7-bare') },
+    expect: { status: 200, json: { accepted: 1 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'unknown fields are dropped, not rejected',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { ...ev('conf-c8-unknown'), promptPreview: 'never stored', extraNested: { a: 1 } },
+    },
+    expect: { status: 200, json: { accepted: 1, invalid: 0 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'an unparseable ts is coerced, not rejected',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { ...ev('conf-c9-ts'), ts: 'definitely not a date' },
+    },
+    expect: { status: 200, json: { accepted: 1, invalid: 0 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'an empty batch is a valid no-op',
+    req: { method: 'POST', path: '/events', headers: HEADERS, body: { schemaVersion: 1, events: [] } },
+    expect: { status: 200, json: { accepted: 0, duplicates: 0, invalid: 0, errors: [] }, requireKeys: RESPONSE_KEYS },
+  },
+  {
+    name: 'an unsupported schemaVersion is a 400',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: { schemaVersion: 2, events: [ev('conf-c10-v2')] },
+    },
+    expect: { status: 400, hasError: true },
+  },
+  {
+    name: 'garbage JSON is a 400, never a 5xx',
+    req: { method: 'POST', path: '/events', headers: HEADERS, body: 'not json at all' },
+    expect: { status: 400, hasError: true },
+  },
+  {
+    name: 'an oversized body is a 413',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: JSON.stringify({ schemaVersion: 1, events: [{ ...ev('conf-c12-big'), classes: { filler: 1 }, deviceId: 'x'.repeat(1_100_000) }] }),
+    },
+    expect: { status: 413 },
+  },
+];
+
+if (TOKEN) {
+  cases.push(
+    {
+      name: 'a missing token is a 401',
+      req: { method: 'POST', path: '/events', body: { schemaVersion: 1, events: [ev('conf-c14-noauth')] } },
+      expect: { status: 401, hasError: true },
+    },
+    {
+      name: 'a wrong token is a 401',
+      req: {
+        method: 'POST', path: '/events', headers: { Authorization: 'Bearer wrong-token' },
+        body: { schemaVersion: 1, events: [ev('conf-c15-wrong')] },
+      },
+      expect: { status: 401, hasError: true },
+    },
+    {
+      name: 'the right token ingests',
+      req: {
+        method: 'POST', path: '/events', headers: AUTH,
+        body: { schemaVersion: 1, events: [ev('conf-c16-auth')] },
+      },
+      expect: { status: 200, json: { accepted: 1 }, requireKeys: RESPONSE_KEYS },
+    },
+  );
+}
+
+// --- subset matching: every expected key must match; actual may carry more.
+function diff(expected, actual, at = 'body') {
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual)) return `${at}: expected an array`;
+    if (expected.length !== actual.length) return `${at}: expected ${expected.length} item(s), got ${actual.length}`;
+    for (let i = 0; i < expected.length; i++) {
+      const d = diff(expected[i], actual[i], `${at}[${i}]`);
+      if (d) return d;
+    }
+    return null;
+  }
+  if (expected !== null && typeof expected === 'object') {
+    if (actual === null || typeof actual !== 'object' || Array.isArray(actual)) {
+      return `${at}: expected an object`;
+    }
+    for (const k of Object.keys(expected)) {
+      const d = diff(expected[k], actual[k], `${at}.${k}`);
+      if (d) return d;
+    }
+    return null;
+  }
+  return expected === actual ? null : `${at}: expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)}`;
+}
+
+let n = 0;
+let failures = 0;
+for (const c of cases) {
+  n += 1;
+  let outcome;
+  try {
+    const res = await fetch(BASE + c.req.path, {
+      method: c.req.method,
+      headers: c.req.headers,
+      body: c.req.method === 'POST'
+        ? (typeof c.req.body === 'string' ? c.req.body : JSON.stringify(c.req.body))
+        : undefined,
+    });
+    let json = null;
+    try { json = await res.json(); } catch { /* non-JSON or empty */ }
+
+    const problems = [];
+    if (res.status !== c.expect.status) {
+      problems.push(`status: expected ${c.expect.status}, got ${res.status}${json ? ` (${JSON.stringify(json).slice(0, 200)})` : ''}`);
+    }
+    if (c.expect.json && json !== null) {
+      const d = diff(c.expect.json, json);
+      if (d) problems.push(d);
+    }
+    if (c.expect.requireKeys && json !== null) {
+      for (const k of c.expect.requireKeys) {
+        if (!(k in json)) problems.push(`missing required key "${k}"`);
+      }
+    }
+    if (c.expect.hasError && json !== null && !json.error) {
+      problems.push('expected an "error" field in the body');
+    }
+    outcome = problems.length ? problems.join('; ') : null;
+  } catch (err) {
+    outcome = `request failed: ${err?.cause?.code || err?.message || err}`;
+  }
+  if (outcome) {
+    failures += 1;
+    console.log(`not ok ${n} - ${c.name}\n  ${outcome}`);
+  } else {
+    console.log(`ok ${n} - ${c.name}`);
+  }
+}
+
+console.log(`# ${n - failures}/${n} conformance checks passed${TOKEN ? ' (auth mode)' : ' (open mode)'}`);
+process.exit(failures ? 1 : 0);

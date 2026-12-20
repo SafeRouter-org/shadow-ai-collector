@@ -1,0 +1,36 @@
+name: test
+
+on: [push, pull_request]
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Unit tests
+        run: npm test
+
+  conformance:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - name: Contract suite, open mode
+        run: |
+          SAM_DB=/tmp/open.db SAM_PORT=8791 node server.js &
+          SRV=$!
+          for i in $(seq 1 30); do curl -fsS http://localhost:8791/health >/dev/null 2>&1 && break; sleep 0.2; done
+          BASE_URL=http://localhost:8791 node spec/conformance/run.mjs
+          kill $SRV
+      - name: Contract suite, auth mode
+        run: |
+          SAM_DB=/tmp/auth.db SAM_PORT=8792 SAM_TOKEN=secret node server.js &
+          SRV=$!
+          for i in $(seq 1 30); do curl -fsS http://localhost:8792/health >/dev/null 2>&1 && break; sleep 0.2; done
+          BASE_URL=http://localhost:8792 CONFORMANCE_TOKEN=secret node spec/conformance/run.mjs
+          kill $SRV

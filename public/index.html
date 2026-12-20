@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Shadow AI Monitor — collector</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Shadow AI Monitor <span class="muted">· collector</span></h1>
+    <button id="refresh" type="button">Refresh now</button>
+  </header>
+  <main>
+    <section id="error" class="error hidden"></section>
+
+    <!-- Totals: the two windows a compliance lead actually asks about. -->
+    <section id="cards" class="cards" aria-label="Totals"></section>
+
+    <section>
+      <h2>By site <span class="muted">(last 30 days)</span></h2>
+      <table>
+        <thead>
+          <tr><th>Site</th><th>Events</th><th>Blocked</th><th>Most-seen class</th></tr>
+        </thead>
+        <tbody id="by-site"></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>Identifier classes <span class="muted">(last 30 days)</span></h2>
+      <table>
+        <thead>
+          <tr><th>Class</th><th>Events containing it</th><th>Strong matches*</th></tr>
+        </thead>
+        <tbody id="by-class"></tbody>
+      </table>
+      <p class="muted small">* Events carry one strong-identifier total, not per-class counts;
+        this column sums it over events containing the class — triage signal, not exact attribution.</p>
+    </section>
+
+    <section>
+      <h2>Recent blocked &amp; exception requests <span class="muted">(50 most recent)</span></h2>
+      <table>
+        <thead>
+          <tr><th>Time</th><th>Site</th><th>Type</th><th>Action</th><th>Identifiers</th><th>App</th></tr>
+        </thead>
+        <tbody id="flagged"></tbody>
+      </table>
+    </section>
+  </main>
+  <footer id="footer" class="muted small"></footer>
+  <script src="/app.js"></script>
+</body>
+</html>

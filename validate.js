@@ -1,0 +1,199 @@
+/*
+ * Shadow AI Monitor collector — event validation.
+ *
+ * The collector sits on the public-ish side of the perimeter, so it trusts
+ * nothing: every field is type-checked, capped, and whitelisted before it
+ * reaches the store. Unknown fields are dropped, not rejected — the
+ * extension may gain fields ahead of the collector, and dropping them keeps
+ * old collectors forward-compatible instead of dead-lettering batches.
+ *
+ * "Cap" means truncate for free-text-ish fields (site, app, subject) and
+ * reject for identifiers (eventId, relatedEventId, deviceId), where a
+ * truncated id would silently break dedupe and exception correlation.
+ */
+
+export const EVENT_TYPES = ['paste', 'drop', 'upload', 'visit', 'exception-request'];
+export const ACTIONS = ['allowed', 'audited', 'warned', 'blocked'];
+
+// RFC 1035 caps a hostname at 253 octets; the rest are generous bounds so a
+// buggy or hostile reporter cannot bloat the store with single fields.
+const MAX_SITE = 253;
+const MAX_APP = 200;
+const MAX_ID = 128;
+const MAX_AGENT_VERSION = 64;
+const MAX_SUBJECT_USER = 200;
+const MAX_SUBJECT_EMAIL = 254; // RFC 5321 limit — the agent caps at 200/254
+// A safety valve on classes cardinality: the engine knows ~11 classes today;
+// 64 leaves room without letting one event carry an unbounded dictionary.
+const MAX_CLASS_KEYS = 64;
+
+function isPlainObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isNonNegativeInteger(v) {
+  return Number.isInteger(v) && v >= 0;
+}
+
+/**
+ * Validate and normalize one event.
+ *
+ * @param {*} raw the parsed JSON event object
+ * @param {Date} now server time, used to coerce a missing/invalid `ts`
+ * @returns {{ ok: boolean, event: object, errors: string[] }}
+ *   `event` is only meaningful when `ok` is true; it contains exactly the
+ *   whitelisted fields, with types coerced to what the store expects.
+ */
+export function validateEvent(raw, now = new Date()) {
+  const errors = [];
+  if (!isPlainObject(raw)) {
+    return { ok: false, event: {}, errors: ['event: must be a JSON object'] };
+  }
+
+  const event = {};
+
+  // --- required identity fields -------------------------------------------
+  const eventId = typeof raw.eventId === 'string' ? raw.eventId : '';
+  if (!eventId) errors.push('eventId: required');
+  else if (eventId.length > MAX_ID) errors.push(`eventId: too long (max ${MAX_ID})`);
+  else event.eventId = eventId;
+
+  if (!EVENT_TYPES.includes(raw.type)) {
+    errors.push(`type: must be one of ${EVENT_TYPES.join('|')}`);
+  } else {
+    event.type = raw.type;
+  }
+
+  if (!ACTIONS.includes(raw.action)) {
+    errors.push(`action: must be one of ${ACTIONS.join('|')}`);
+  } else {
+    event.action = raw.action;
+  }
+
+  if (typeof raw.site !== 'string' || raw.site === '') {
+    errors.push('site: required non-empty string');
+  } else {
+    // Lowercase: hostnames are case-insensitive and the dashboard groups
+    // by site, so "ChatGPT.com" and "chatgpt.com" must be one row.
+    event.site = raw.site.toLowerCase().slice(0, MAX_SITE);
+  }
+
+  // --- ts: parseable, else coerce to server time --------------------------
+  // The reporter sends ISO strings; a clock-skewed device may send garbage.
+  // Rather than dropping the whole event we stamp it on arrival, which keeps
+  // the timeline roughly right and the event count exact.
+  const parsed = raw.ts === undefined || raw.ts === null ? NaN : new Date(raw.ts).getTime();
+  event.ts = Number.isFinite(parsed) ? new Date(parsed).toISOString() : now.toISOString();
+
+  // --- classes: object of finite, non-negative numbers --------------------
+  if (!isPlainObject(raw.classes)) {
+    errors.push('classes: required object of class-name → count');
+  } else {
+    const keys = Object.keys(raw.classes);
+    if (keys.length > MAX_CLASS_KEYS) {
+      errors.push(`classes: too many keys (max ${MAX_CLASS_KEYS})`);
+    } else {
+      const classes = {};
+      let bad = false;
+      for (const k of keys) {
+        const v = raw.classes[k];
+        if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+          errors.push(`classes.${k}: must be a finite non-negative number`);
+          bad = true;
+          break;
+        }
+        classes[k] = v;
+      }
+      if (!bad) event.classes = classes;
+    }
+  }
+
+  // --- numeric counters ----------------------------------------------------
+  // Missing totals are derived from classes; present-but-wrong types are
+  // rejected, since silently zeroing them would hide real identifier volume.
+  const classSum = event.classes
+    ? Object.values(event.classes).reduce((n, v) => n + v, 0)
+    : 0;
+  if (raw.totalIdentifiers === undefined) {
+    event.totalIdentifiers = classSum;
+  } else if (!isNonNegativeInteger(raw.totalIdentifiers)) {
+    errors.push('totalIdentifiers: must be a non-negative integer');
+  } else {
+    event.totalIdentifiers = raw.totalIdentifiers;
+  }
+
+  for (const key of ['bytes', 'strongIdentifiers', 'scannedBytes', 'unscannedFiles']) {
+    const v = raw[key];
+    if (v === undefined || v === null) {
+      // The extension always sends bytes; defaulting it to 0 keeps the
+      // NOT NULL column honest for hand-rolled reporters.
+      if (key === 'bytes') event.bytes = 0;
+      continue;
+    }
+    if (!isNonNegativeInteger(v)) errors.push(`${key}: must be a non-negative integer`);
+    else event[key] = v;
+  }
+
+  // --- strings that are optional ------------------------------------------
+  if (raw.app === undefined || raw.app === null || raw.app === '') {
+    event.app = event.site || ''; // the extension defaults app to site too
+  } else if (typeof raw.app !== 'string') {
+    errors.push('app: must be a string');
+  } else {
+    event.app = raw.app.slice(0, MAX_APP);
+  }
+
+  if (raw.relatedEventId !== undefined && raw.relatedEventId !== null) {
+    if (typeof raw.relatedEventId !== 'string' || raw.relatedEventId.length > MAX_ID) {
+      errors.push(`relatedEventId: must be a string of at most ${MAX_ID} chars`);
+    } else {
+      event.relatedEventId = raw.relatedEventId;
+    }
+  }
+
+  if (raw.deviceId !== undefined && raw.deviceId !== null) {
+    if (typeof raw.deviceId !== 'string' || raw.deviceId.length > MAX_ID) {
+      errors.push(`deviceId: must be a string of at most ${MAX_ID} chars or null`);
+    } else {
+      event.deviceId = raw.deviceId;
+    }
+  }
+
+  if (raw.agentVersion === undefined || raw.agentVersion === null) {
+    event.agentVersion = 'unknown';
+  } else if (typeof raw.agentVersion !== 'string') {
+    errors.push('agentVersion: must be a string');
+  } else {
+    event.agentVersion = raw.agentVersion.slice(0, MAX_AGENT_VERSION);
+  }
+
+  // --- subject (managed-policy identity, may appear later) -----------------
+  if (raw.subject !== undefined && raw.subject !== null) {
+    if (!isPlainObject(raw.subject)) {
+      errors.push('subject: must be an object { user, email }');
+    } else {
+      const subject = {};
+      let bad = false;
+      for (const k of ['user', 'email']) {
+        const v = raw.subject[k];
+        if (v === undefined || v === null) continue;
+        if (typeof v !== 'string') {
+          errors.push(`subject.${k}: must be a string`);
+          bad = true;
+          break;
+        }
+        subject[k] = v.slice(0, k === 'email' ? MAX_SUBJECT_EMAIL : MAX_SUBJECT_USER);
+      }
+      if (!bad) event.subject = subject;
+    }
+  }
+
+  // --- schemaVersion -------------------------------------------------------
+  // The envelope carries it too; here we only refuse a *different* version,
+  // since absent means "the reporter predates the field" and is still 1.
+  if (raw.schemaVersion !== undefined && raw.schemaVersion !== 1) {
+    errors.push('schemaVersion: only 1 is supported');
+  }
+
+  return { ok: errors.length === 0, event, errors };
+}

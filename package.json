@@ -1,0 +1,17 @@
+{
+  "name": "saferouter-collector",
+  "version": "0.1.0",
+  "description": "Self-hosted collector for Shadow AI Monitor metadata events: ingest, SQLite storage, dashboard, CSV and OCSF export.",
+  "type": "module",
+  "main": "server.js",
+  "license": "Apache-2.0",
+  "repository": "github:saferouter/collector",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test",
+    "test:conformance": "node spec/conformance/run.mjs"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}

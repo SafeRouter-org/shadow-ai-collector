@@ -1,0 +1,61 @@
+# The v1 ingest contract
+
+This directory is the **shared contract** every SafeRouter browser-agent
+event collector speaks. It exists so that multiple implementations — the
+Node reference collector in this repo, the Rust production collector in
+the SafeRouter stack, any future port — can be substituted for one
+another without surprises.
+
+**Spec-first rule:** a contract change is a PR to this directory first;
+implementations update afterwards and their CI proves conformance. No
+implementation "owns" the semantics.
+
+## What is normative
+
+- `POST /events` — the ingest surface: envelope shape, per-event
+  validation and coercion rules, the 200-response semantics
+  (`accepted`/`duplicates`/`invalid`/`errors`), dedupe by `eventId`,
+  the unknown-fields-are-dropped rule, and the error status policy
+  (garbage is never a 5xx). See `openapi.yaml` and
+  `event-envelope.schema.json`.
+- `GET /health` — liveness, `200 {"ok": true}`.
+- The delivery assumptions an agent relies on: at-least-once delivery,
+  so **dedupe on `eventId` is mandatory**; a batch a collector rejects
+  with 4xx (except 408/429) is dead-lettered by the agent, so permanent
+  rejection must mean *permanently invalid input*, never a transient
+  server mood.
+
+## What is reference-only
+
+Read APIs (`/api/stats`, `/api/events`, `/api/events.csv`, `/api/ocsf`),
+the Slack/Teams alerting, the retention sweep and the dashboard are
+features of *this* Node collector. They are useful, documented in the
+repo README, and explicitly **not** part of the contract a second
+implementation must provide.
+
+## Conformance suite
+
+`conformance/run.mjs` is a black-box, stdlib-only runner: it points at a
+running collector over HTTP and asserts the observable contract. No
+implementation internals are consulted, which is what makes it usable
+against the Rust backend or any port.
+
+```sh
+# open mode (collector started without a token)
+BASE_URL=http://localhost:8787 node spec/conformance/run.mjs
+
+# auth mode (collector started with SAM_TOKEN=secret)
+BASE_URL=http://localhost:8787 CONFORMANCE_TOKEN=secret node spec/conformance/run.mjs
+```
+
+Auth-mode cases run only when `CONFORMANCE_TOKEN` is set; run **both**
+modes in CI. A collector is conformant when both modes exit 0.
+
+## Versioning
+
+`schemaVersion: 1` is current. A future version 2 must be additive from
+the collector's point of view (an old collector answers 400
+`unsupported schemaVersion` — the agent then knows to stop, not to
+retry), never silently reinterpreted. Field-level changes that old
+collectors must tolerate ride under the unknown-fields-are-dropped
+rule.

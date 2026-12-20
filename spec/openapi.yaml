@@ -1,0 +1,180 @@
+# SafeRouter browser-agent collector — v1 ingest contract (OpenAPI)
+#
+# This file is NORMATIVE for POST /events and GET /health.
+# Read APIs, dashboards and alerting are reference-collector features and
+# deliberately absent here — see spec/README.md.
+#
+# The field-level authority is event-envelope.schema.json (same directory);
+# the schemas below are kept in sync for OpenAPI tooling.
+openapi: 3.1.0
+info:
+  title: SafeRouter collector ingest
+  version: 1.0.0
+  description: |
+    Receives metadata-only events from SafeRouter browser agents: which
+    employee-adjacent surface saw which class of identifier, and what the
+    policy did about it — never prompt content.
+
+    Contract rules every conformant collector implements:
+
+    - **Dedupe by eventId (mandatory).** Agents deliver at-least-once;
+      a repeat eventId counts once and is reported in `duplicates`,
+      never stored twice.
+    - **Unknown fields are dropped, not rejected.** A newer agent talking
+      to an older collector must not dead-letter batches.
+    - **Bad input is never a 5xx.** Invalid events are rejected
+      *per event* and reported with reasons; the rest of the batch is
+      stored. Structurally broken requests (bad JSON, wrong shape) are
+      400. Agents treat 4xx (except 408/429) as permanent and
+      dead-letter, so permanent rejection must mean permanently invalid
+      input.
+    - **ts coercion.** A missing or unparseable `ts` becomes the
+      collector's receive time; the event is kept, not dropped for clock
+      skew.
+    - **Caps.** 1 MiB body ceiling (413 beyond); per-field caps per
+      event-envelope.schema.json; oversized identifier ids are rejected
+      rather than truncated (a truncated id silently breaks dedupe).
+    - **Auth.** When the deployment configures a token, requests without
+      the right `Authorization: Bearer` get 401; when unconfigured the
+      deployment is open and the collector warns at startup.
+    - **Tolerated shapes.** The canonical body is
+      `{schemaVersion, events: [...]}`; a bare single event object is
+      accepted because hand-rolled reporters get this wrong constantly.
+      An empty `events` array is a valid no-op batch.
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /events:
+    post:
+      summary: Ingest a batch of events
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/EventEnvelope'
+                - $ref: '#/components/schemas/Event'
+      responses:
+        '200':
+          description: |
+            Batch processed. Accepted events are durably stored (and
+            handed to alerting) before the response, so 200 means
+            "accepted", not merely "received".
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IngestResponse' }
+        '400':
+          description: Bad JSON, a non-object body, or an unsupported schemaVersion.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: A token is configured and missing/wrong.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '413':
+          description: Body exceeds the 1 MiB ceiling.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+  /health:
+    get:
+      summary: Liveness
+      responses:
+        '200':
+          description: The collector is up.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok: { const: true }
+components:
+  schemas:
+    EventEnvelope:
+      type: object
+      required: [events]
+      properties:
+        schemaVersion:
+          enum: [1]
+          description: Absent means 1. Any other value is rejected with 400.
+        events:
+          type: array
+          items: { $ref: '#/components/schemas/Event' }
+          description: |
+            The reference agent sends batches of up to 20 events once a
+            minute while its queue is non-empty; the 1 MiB body cap is
+            the real ceiling.
+    Event:
+      type: object
+      required: [eventId, type, action, site, classes]
+      additionalProperties: true
+      description: |
+        Full field-level constraints (types, caps, defaults, coercion)
+        are normative in event-envelope.schema.json. Unknown properties
+        are dropped, not rejected.
+      properties:
+        eventId: { type: string, maxLength: 128 }
+        ts: { type: string }
+        site: { type: string, maxLength: 253 }
+        app: { type: string, maxLength: 200 }
+        type:
+          enum: [paste, drop, upload, visit, exception-request]
+        action:
+          enum: [allowed, audited, warned, blocked]
+        classes:
+          type: object
+          maxProperties: 64
+          additionalProperties: { type: number, minimum: 0 }
+        totalIdentifiers: { type: integer, minimum: 0 }
+        strongIdentifiers: { type: integer, minimum: 0 }
+        bytes: { type: integer, minimum: 0 }
+        scannedBytes: { type: integer, minimum: 0 }
+        unscannedFiles: { type: integer, minimum: 0 }
+        relatedEventId: { type: string, maxLength: 128 }
+        deviceId: { type: string, maxLength: 128 }
+        agentVersion: { type: string, maxLength: 64 }
+        subject:
+          type: object
+          additionalProperties: false
+          properties:
+            user: { type: string, maxLength: 200 }
+            email: { type: string, maxLength: 254 }
+    IngestResponse:
+      type: object
+      required: [accepted, duplicates, invalid, errors]
+      properties:
+        accepted:
+          type: integer
+          minimum: 0
+          description: Events stored by this request (dedupe excluded).
+        duplicates:
+          type: integer
+          minimum: 0
+          description: Events whose eventId was already stored (in this batch or earlier).
+        invalid:
+          type: integer
+          minimum: 0
+          description: Events rejected by validation. The valid remainder is still stored.
+        errors:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            required: [eventId, error]
+            properties:
+              eventId: { type: [string, 'null'] }
+              error: { type: string }
+          description: First 20 rejection reasons; `invalid` counts them all.
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error: { type: string }
