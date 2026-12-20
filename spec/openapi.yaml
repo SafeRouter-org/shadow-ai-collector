@@ -25,9 +25,11 @@ info:
     - **Bad input is never a 5xx.** Invalid events are rejected
       *per event* and reported with reasons; the rest of the batch is
       stored. Structurally broken requests (bad JSON, wrong shape) are
-      400. Agents treat 4xx (except 408/429) as permanent and
-      dead-letter, so permanent rejection must mean permanently invalid
-      input.
+      400. Agents treat 4xx as follows: payload rejections (400, 413,
+      422, …) are permanent and dead-lettered — so permanent rejection
+      must mean permanently invalid input — while auth/configuration
+      failures (401, 403, 404) judge the deployment, not the events, and
+      the reference agent pauses (queue kept) rather than destroys them.
     - **ts coercion.** A missing or unparseable `ts` becomes the
       collector's receive time, and a `ts` further than a small skew
       tolerance in the future is clamped to it; the event is kept, not

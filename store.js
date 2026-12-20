@@ -218,7 +218,7 @@ export function openStore(path) {
    * the extension's envelope fields (camelCase, classes parsed), which is
    * what both the dashboard and the OCSF export want.
    */
-  function listEvents({ limit = 50, action, type, flagged = false, receivedAfter } = {}) {
+  function listEvents({ limit = 50, action, type, flagged = false, receivedAfter, cursor, arrival } = {}) {
     const where = [];
     const params = [];
     if (action) {
@@ -231,11 +231,20 @@ export function openStore(path) {
     }
     // "flagged" = the two things a compliance lead actually triages first.
     if (flagged) where.push("(action = 'blocked' OR type = 'exception-request')");
-    // Incremental-pull cursor: strictly greater than the last received_at
-    // a consumer has seen. received_at is collector-owned (monotonic per
-    // deployment), so it never misses late-arriving older events the way a
-    // client ts-based cursor would.
-    if (receivedAfter) {
+    // Keyset continuation on collector-owned fields: filter and ordering
+    // use exactly the same pair, so a page walk can never skip or repeat
+    // a row. received_at is per-batch (a whole batch shares one instant),
+    // so the event id breaks the tie. Under `arrival` ordering,
+    // `received_after` is a consistent lower bound too (it filters the
+    // same field the ordering uses).
+    if (cursor) {
+      where.push('(received_at > ? OR (received_at = ? AND event_id > ?))');
+      params.push(cursor.receivedAt, cursor.receivedAt, cursor.eventId);
+    } else if (receivedAfter) {
+      // Timestamp filter without a cursor: approximate under paging when
+      // the ordering is ts (a timestamp-only cursor cannot express "after
+      // event X of the same batch"). Kept for simple one-shot pulls;
+      // integrations that page use the opaque keyset cursor.
       where.push('received_at > ?');
       params.push(receivedAfter);
     }
@@ -243,20 +252,30 @@ export function openStore(path) {
     const rows = db
       .prepare(
         `SELECT * FROM events ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-         ORDER BY ts DESC, event_id DESC LIMIT ?`
+         ${arrival ? 'ORDER BY received_at ASC, event_id ASC' : 'ORDER BY ts DESC, event_id DESC'} LIMIT ?`
       )
       .all(...params);
     return rows.map(rowToEvent);
   }
 
   /** Raw rows for the CSV export: snake_case columns, classes as JSON text. */
-  function rawEvents(limit, receivedAfter) {
+  function rawEvents(limit, receivedAfter, cursor, arrival) {
+    const where = [];
+    const params = [];
+    if (cursor) {
+      where.push('(received_at > ? OR (received_at = ? AND event_id > ?))');
+      params.push(cursor.receivedAt, cursor.receivedAt, cursor.eventId);
+    } else if (receivedAfter) {
+      where.push('received_at > ?');
+      params.push(receivedAfter);
+    }
+    params.push(limit);
     return db
       .prepare(
-        `SELECT * FROM events ${receivedAfter ? 'WHERE received_at > ?' : ''}
-         ORDER BY ts DESC, event_id DESC LIMIT ?`
+        `SELECT * FROM events ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+         ${arrival ? 'ORDER BY received_at ASC, event_id ASC' : 'ORDER BY ts DESC, event_id DESC'} LIMIT ?`
       )
-      .all(...(receivedAfter ? [receivedAfter, limit] : [limit]));
+      .all(...params);
   }
 
   /**

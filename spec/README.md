@@ -21,7 +21,9 @@ implementation "owns" the semantics.
 - `GET /health` — liveness, `200 {"ok": true}`.
 - The delivery assumptions an agent relies on: at-least-once delivery,
   so **dedupe on `eventId` is mandatory**; a batch a collector rejects
-  with 4xx (except 408/429) is dead-lettered by the agent, so permanent
+  with 4xx (except 408/429, and the configuration-judging 401/403/404,
+  which the reference agent treats as a pause, not a loss) is
+  dead-lettered by the agent, so permanent
   rejection must mean *permanently invalid input*, never a transient
   server mood.
 - **CORS preflight** — agents run in browsers without host permissions

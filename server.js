@@ -143,13 +143,14 @@ export function createServer(opts = {}) {
   }
 
   // --- plumbing ------------------------------------------------------------
-  function sendJson(res, status, obj) {
+  function sendJson(res, status, obj, extraHeaders) {
     const body = JSON.stringify(obj);
     res.writeHead(status, {
       ...CORS_HEADERS,
       'content-type': 'application/json; charset=utf-8',
       'content-length': Buffer.byteLength(body),
       'x-content-type-options': 'nosniff',
+      ...extraHeaders,
     });
     res.end(body);
   }
@@ -308,7 +309,14 @@ export function createServer(opts = {}) {
     if (!adminToken) return sendJson(res, 403, { error: 'read access disabled: set SAM_ADMIN_TOKEN' });
     if (!authorizedAdmin(req)) return sendJson(res, 401, { error: 'unauthorized' });
 
-    // Incremental-pull cursor: strictly-after received_at. Garbage in, 400.
+    // Incremental pulls have two cursor forms:
+    //  - `cursor`: opaque keyset on (received_at, event_id) — collector-owned
+    //    fields, ordered exactly as filtered. A whole batch can share one
+    //    arrival instant, so a timestamp-only cursor can skip same-batch
+    //    rows; the event id breaks the tie. This is the one integrations
+    //    should use.
+    //  - `received_after`: deprecated timestamp filter, approximate under
+    //    paging (documented; kept for simple one-shot pulls).
     const cursorParam = url.searchParams.get('received_after');
     let receivedAfter;
     if (cursorParam) {
@@ -316,6 +324,16 @@ export function createServer(opts = {}) {
       if (Number.isNaN(t.getTime())) return sendJson(res, 400, { error: 'received_after: must be an ISO 8601 timestamp' });
       receivedAfter = t.toISOString();
     }
+    const pageParam = url.searchParams.get('cursor');
+    let page;
+    if (pageParam) {
+      page = decodeCursor(pageParam);
+      if (!page) return sendJson(res, 400, { error: 'cursor: malformed; use the opaque value from x-next-cursor' });
+    }
+    // A keyset walk (`walk=1`; any cursor implies it) orders pages by
+    // collector arrival order — the only ordering a cursor can continue.
+    // The default view stays newest-first for the dashboard.
+    const arrival = page !== undefined || url.searchParams.get('walk') === '1';
 
     const p = url.pathname;
     if (p === '/api/stats') {
@@ -331,23 +349,38 @@ export function createServer(opts = {}) {
       if (action && !ACTIONS.includes(action)) return sendJson(res, 400, { error: `unknown action: ${action}` });
       if (type && !EVENT_TYPES.includes(type)) return sendJson(res, 400, { error: `unknown type: ${type}` });
       const flagged = url.searchParams.get('flagged') === '1';
-      return sendJson(res, 200, store.listEvents({ limit, action, type, flagged, receivedAfter }));
+      const rows = store.listEvents({ limit, action, type, flagged, receivedAfter, cursor: page, arrival });
+      const headers = {};
+      if (rows.length === limit) {
+        const last = rows[rows.length - 1];
+        headers['x-next-cursor'] = encodeCursor(last.receivedAt, last.eventId);
+      }
+      return sendJson(res, 200, rows, headers);
     }
     if (p === '/api/events.csv') {
-      return sendCsv(res, store.rawEvents(CSV_CAP, receivedAfter));
+      const rows = store.rawEvents(CSV_CAP, receivedAfter, page, arrival);
+      const extra = {};
+      if (rows.length === CSV_CAP) {
+        extra['x-next-cursor'] = encodeCursor(rows[rows.length - 1].received_at, rows[rows.length - 1].event_id);
+      }
+      return sendCsv(res, rows, extra);
     }
     if (p === '/api/ocsf') {
       const days = clampInt(url.searchParams.get('days'), 30, 1, 365);
-      // listEvents orders newest-first and caps (OCSF_CAP bounds the scan);
-      // the days window is then filtered in JS.
+      // listEvents orders newest-first (oldest-first under a cursor) and
+      // caps (OCSF_CAP bounds the scan); the days window is then filtered
+      // in JS.
       const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
-      const recent = store.listEvents({ limit: OCSF_CAP, receivedAfter });
-      return sendJson(res, 200, recent.filter((e) => e.ts >= since).map(toOcsf));
+      const recent = store.listEvents({ limit: OCSF_CAP, receivedAfter, cursor: page, arrival });
+      const extra = recent.length === OCSF_CAP
+        ? { 'x-next-cursor': encodeCursor(recent[recent.length - 1].receivedAt, recent[recent.length - 1].eventId) }
+        : {};
+      return sendJson(res, 200, recent.filter((e) => e.ts >= since).map(toOcsf), extra);
     }
     return sendJson(res, 404, { error: 'not found' });
   }
 
-  function sendCsv(res, rows) {
+  function sendCsv(res, rows, extraHeaders) {
     const lines = [CSV_COLUMNS.join(',')];
     for (const r of rows) {
       // Raw rows carry the stored JSON text for classes/subject; it goes
@@ -359,6 +392,7 @@ export function createServer(opts = {}) {
     res.writeHead(200, {
       'content-type': 'text/csv; charset=utf-8',
       'content-disposition': 'attachment; filename="events.csv"',
+      ...extraHeaders,
     });
     res.end(body);
   }
@@ -480,6 +514,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+// Opaque keyset cursor over (received_at, event_id): collector-owned
+// fields, and the same pair the page is ordered and filtered by. Garbage
+// in decodes to null and answers a 400.
+function encodeCursor(receivedAt, eventId) {
+  return Buffer.from(`${receivedAt}\t${eventId}`, 'utf8').toString('base64url');
+}
+
+function decodeCursor(value) {
+  try {
+    const [receivedAt, eventId] = Buffer.from(value, 'base64url').toString('utf8').split('\t');
+    if (!receivedAt || !eventId) return null;
+    return { receivedAt, eventId };
+  } catch (e) {
+    return null;
+  }
 }
 
 function opt(given, envValue, fallback) {

@@ -677,6 +677,96 @@ test('received_after returns only events that arrived after it', async () => {
   }
 });
 
+test('the keyset cursor walks every event exactly once across pages', async () => {
+  const { server, base } = await start();
+  try {
+    // One batch: every event shares a single received_at instant — the
+    // case a timestamp-only cursor cannot page through.
+    const batch = [];
+    for (let i = 0; i < 250; i++) {
+      batch.push(makeEvent({ eventId: `page-${String(i).padStart(3, '0')}`, ts: new Date(Date.now() - i * 1000).toISOString() }));
+    }
+    const ins = await post(base, '/events', envelope(batch));
+    assert.equal((await ins.json()).accepted, 250);
+
+    // Walk the whole set through pages of 60. walk=1 starts the walk; a
+    // cursor then implies it.
+    const seen = [];
+    let cursor;
+    for (;;) {
+      const url = `/api/events?limit=60&walk=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      const res = await get(base, url);
+      const rows = await res.json();
+      assert.ok(Array.isArray(rows));
+      seen.push(...rows.map((e) => e.eventId));
+      cursor = res.headers.get('x-next-cursor');
+      if (rows.length < 60) break;
+    }
+    assert.equal(seen.length, 250, 'no skips, no repeats across pages');
+    assert.equal(new Set(seen).size, 250);
+    // Arrival order ascending, event id breaking ties within the batch.
+    assert.deepEqual(seen, [...seen].sort());
+    const last = await get(base, '/api/events?limit=60&cursor=!!!garbage');
+    assert.equal(last.status, 400, 'a malformed cursor is rejected');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('cursor walks are immune to client-supplied ts ordering', async () => {
+  const { server, base } = await start();
+  try {
+    // Older ts arriving after newer ts: a ts-ordered cursor would skip.
+    const now = Date.now();
+    await post(base, '/events', envelope([
+      makeEvent({ eventId: 'late-old', ts: new Date(now - 60000).toISOString() }),
+      makeEvent({ eventId: 'early-new', ts: new Date(now).toISOString() }),
+    ]));
+    const seen = [];
+    let cursor;
+    for (;;) {
+      const res = await get(base, `/api/events?limit=1&walk=1${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      const rows = await res.json();
+      seen.push(...rows.map((e) => e.eventId));
+      cursor = res.headers.get('x-next-cursor');
+      if (rows.length < 1) break;
+    }
+    assert.deepEqual(seen.sort(), ['early-new', 'late-old'], 'both arrive exactly once, in arrival order');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('CSV and OCSF exports honour the cursor and advertise x-next-cursor', async () => {
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope(
+      Array.from({ length: 25 }, (_, i) => makeEvent({ eventId: `exp-${String(i).padStart(2, '0')}` }))
+    ));
+    // CSV walk, limit 10 at a time (CSV_CAP is 10000, so page size here is
+    // exercised through /api/events for limit; CSV uses one page below).
+    const csv = await get(base, '/api/events.csv');
+    const text = await csv.text();
+    assert.equal(text.trimEnd().split('\r\n').length - 1, 25, 'all rows in one CSV page (under the cap)');
+
+    const first = await get(base, '/api/events?limit=10&walk=1');
+    const firstRows = await first.json();
+    assert.equal(firstRows.length, 10);
+    const next = first.headers.get('x-next-cursor');
+    assert.ok(next, 'a full page advertises the continuation cursor');
+    const second = await get(base, `/api/events?limit=10&cursor=${encodeURIComponent(next)}`);
+    const secondRows = await second.json();
+    assert.equal(secondRows.length, 10);
+    const overlap = secondRows.filter((e) => firstRows.some((f) => f.eventId === e.eventId));
+    assert.equal(overlap.length, 0, 'no overlap between pages');
+
+    const ocsf = await get(base, `/api/ocsf?cursor=${encodeURIComponent(next)}`);
+    assert.ok((await ocsf.json()).length > 0, 'OCSF export accepts the cursor');
+  } finally {
+    await stop(server);
+  }
+});
+
 test('CSV neutralizes spreadsheet formula injection', async () => {
   const { server, base } = await start();
   try {

@@ -51,9 +51,17 @@ The read APIs below are guarded by the **admin token** — send
 employee's browser and must not be able to read the dashboard. Reads fail
 closed: with no `SAM_ADMIN_TOKEN` configured they answer 403.
 
-Export endpoints accept a cursor, `?received_after=<ISO instant>`, returning
-events that arrived strictly after it — collector-owned arrival time, so
-late-arriving older events are never skipped by an incremental pull.
+Export endpoints support incremental pulls in two forms:
+
+- **`?cursor=<opaque>` (recommended)** — a keyset cursor over
+  `(received_at, event_id)`, the same pair every page is ordered and
+  filtered by. A full batch can share one arrival instant, so a
+  timestamp-only cursor can skip same-batch rows; the event id breaks the
+  tie. Start a walk with `?limit=n&walk=1` (any cursor implies it); a full
+  page answers with an `x-next-cursor` header; the walk is done when it
+  doesn't. Cursor pages are ordered by arrival (oldest first).
+- **`?received_after=<ISO instant>`** — deprecated timestamp filter,
+  approximate under paging; fine for simple one-shot pulls.
 
 | Method & path | Description |
 | --- | --- |
