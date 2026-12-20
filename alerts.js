@@ -1,8 +1,10 @@
 /*
  * Shadow AI Monitor collector — webhook alerts.
  *
- * When a batch contains blocked events and a webhook is configured, POST a
- * short human-readable summary (one call per webhook per batch). The summary
+ * When a batch contains blocked events (enforcement events only —
+ * exception-request appeals carry the contested action but are excluded)
+ * and a webhook is configured, POST a short human-readable summary (one
+ * call per webhook per batch). The summary
  * carries counts and site names only — never event content, which the
  * events do not contain in the first place.
  *
@@ -25,7 +27,11 @@
  */
 export function notifyWebhooks({ events, fetchImpl, slackUrl, teamsUrl }) {
   const doFetch = fetchImpl || ((...a) => fetch(...a));
-  const blocked = (Array.isArray(events) ? events : []).filter((e) => e && e.action === 'blocked');
+  // An exception-request carries the contested action for context; the
+  // employee is appealing it, so it is not an enforcement event and must
+  // not page anyone. (It stays in the event stream for review.)
+  const blocked = (Array.isArray(events) ? events : [])
+    .filter((e) => e && e.action === 'blocked' && e.type !== 'exception-request');
   if (blocked.length === 0) return Promise.resolve([]);
 
   const targets = [];

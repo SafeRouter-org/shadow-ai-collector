@@ -127,11 +127,17 @@ export function openStore(path) {
     return result;
   }
 
+  // Enforcement metrics never count an exception-request as blocked: an
+  // appeal *carries* the contested action for context, but the employee is
+  // contesting it — counting it as an enforcement event inflates every
+  // blocked metric. The raw event and exports keep it (review trail).
+  const BLOCKED_ENFORCED = "(action = 'blocked' AND type != 'exception-request')";
+
   function totalsSince(sinceIso) {
     return db
       .prepare(
         `SELECT COUNT(*) AS events,
-                COALESCE(SUM(action = 'blocked'), 0) AS blocked,
+                COALESCE(SUM(${BLOCKED_ENFORCED}), 0) AS blocked,
                 COUNT(DISTINCT device_id) AS devices
          FROM events WHERE ts >= ?`
       )
@@ -150,7 +156,7 @@ export function openStore(path) {
       .prepare(
         `SELECT substr(ts, 1, 10) AS day,
                 COUNT(*) AS events,
-                COALESCE(SUM(action = 'blocked'), 0) AS blocked
+                COALESCE(SUM(${BLOCKED_ENFORCED}), 0) AS blocked
          FROM events WHERE ts >= ?
          GROUP BY day ORDER BY day`
       )
@@ -159,7 +165,7 @@ export function openStore(path) {
       .prepare(
         `SELECT site,
                 COUNT(*) AS events,
-                COALESCE(SUM(action = 'blocked'), 0) AS blocked
+                COALESCE(SUM(${BLOCKED_ENFORCED}), 0) AS blocked
          FROM events WHERE ts >= ?
          GROUP BY site ORDER BY events DESC, site ASC`
       )

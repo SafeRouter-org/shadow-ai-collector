@@ -46,7 +46,13 @@ const SEVERITY_NAME = { 1: 'Informational', 2: 'Low', 3: 'Medium', 4: 'High' };
  * @returns {object} an OCSF-shaped finding object
  */
 export function toOcsf(event) {
-  const severityId = SEVERITY_BY_ACTION[event.action] ?? 1;
+  // An exception-request is an employee appeal, not an enforcement
+  // decision: it carries the contested action for context only. Exporting
+  // it at finding severity would turn every appeal into a High finding in
+  // the SIEM; it stays in the export as an informational review-trail item.
+  const severityId = event.type === 'exception-request'
+    ? 1
+    : (SEVERITY_BY_ACTION[event.action] ?? 1);
 
   // Counts render in a fixed (alphabetical) order so the same event always
   // produces byte-identical output — downstream diffing and dedupe stay sane.

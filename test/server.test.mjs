@@ -337,6 +337,61 @@ test('aggregates stats correctly for a crafted mix', async () => {
   }
 });
 
+test('an appeal (exception-request+blocked) never inflates enforcement metrics', async () => {
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope([
+      // One real enforcement block and one appeal of a block — the appeal
+      // carries the contested action for context only.
+      makeEvent({ eventId: 'ev-enforced', action: 'blocked', classes: { pan: 1 }, totalIdentifiers: 1 }),
+      makeEvent({ eventId: 'ev-appeal', type: 'exception-request', action: 'blocked', relatedEventId: 'ev-enforced' }),
+    ]));
+
+    const stats = await (await get(base, '/api/stats?days=7')).json();
+    assert.equal(stats.totals.events, 2, 'both events are stored');
+    assert.equal(stats.totals.blocked, 1, 'the appeal is not a blocked count');
+    assert.equal(stats.last24h.blocked, 1);
+    assert.equal(stats.last7d.blocked, 1);
+    assert.equal(stats.byDay[0].blocked, 1, 'byDay excludes appeals from blocked');
+    assert.equal(stats.bySite[0].blocked, 1, 'bySite excludes appeals from blocked');
+
+    // flagged keeps its meaning: appeals remain their own triage category.
+    const flagged = await (await get(base, '/api/events?flagged=1')).json();
+    assert.deepEqual(flagged.map((e) => e.eventId).sort(), ['ev-appeal', 'ev-enforced']);
+    const byType = await (await get(base, '/api/events?type=exception-request')).json();
+    assert.equal(byType.length, 1, 'appeals remain listed and filterable — nothing is dropped');
+
+    const findings = await (await get(base, '/api/ocsf?days=7')).json();
+    const appeal = findings.find((f) => f.finding_info.uid === 'ev-appeal');
+    assert.ok(appeal, 'the appeal is exported — a review trail, not deleted');
+    assert.equal(appeal.severity_id, 1, 'appeals export as informational, never High');
+    assert.equal(appeal.severity, 'Informational');
+    const enforced = findings.find((f) => f.finding_info.uid === 'ev-enforced');
+    assert.equal(enforced.severity_id, 4, 'real blocks keep their severity');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('type/action combinations are validated at ingest', async () => {
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      makeEvent({ eventId: 'ok-paste', action: 'warned' }),
+      makeEvent({ eventId: 'ok-appeal', type: 'exception-request', action: 'audited', relatedEventId: 'ok-paste' }),
+      makeEvent({ eventId: 'bad-type', type: 'exfiltrate' }), // unknown type
+      makeEvent({ eventId: 'bad-action', action: 'denied' }), // unknown action
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 2, 'valid combos pass');
+    assert.equal(body.invalid, 2);
+    assert.match(body.errors.map((e) => e.error).join(' '), /type: must be one of/);
+    assert.match(body.errors.map((e) => e.error).join(' '), /action: must be one of/);
+  } finally {
+    await stop(server);
+  }
+});
+
 test('filters /api/events by action, type and flagged', async () => {
   const { server, base } = await start();
   try {
@@ -462,6 +517,8 @@ test('notifies webhooks only for blocked events and only when configured', async
     await post(wired.base, '/events', envelope([
       makeEvent({ action: 'allowed', site: 'docs.google.com' }),
       makeEvent({ action: 'blocked', site: 'chatgpt.com' }),
+      // An appeal of a block is not an enforcement event: it must not page.
+      makeEvent({ type: 'exception-request', action: 'blocked', site: 'chatgpt.com' }),
     ]));
     assert.equal(calls.length, 2, 'one call per configured webhook');
     assert.deepEqual(

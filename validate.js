@@ -18,6 +18,20 @@
 export const EVENT_TYPES = ['paste', 'drop', 'upload', 'visit', 'exception-request'];
 export const ACTIONS = ['allowed', 'audited', 'warned', 'blocked'];
 
+// Valid type/action combinations, pinned per current reporter behavior.
+// Activity events carry the policy outcome; an exception-request carries
+// the *contested* action (the employee is appealing it), which is drawn
+// from the same enum. An explicit table rejects contract drift on either
+// side — a new type or a renamed action must land here deliberately.
+const ACTIONS_BY_TYPE = {
+  paste: ACTIONS,
+  drop: ACTIONS,
+  upload: ACTIONS,
+  visit: ACTIONS,
+  // The contested action set == ACTIONS today; unknown actions are rejected.
+  'exception-request': ACTIONS,
+};
+
 // RFC 1035 caps a hostname at 253 octets; the rest are generous bounds so a
 // buggy or hostile reporter cannot bloat the store with single fields.
 const MAX_SITE = 253;
@@ -73,14 +87,17 @@ export function validateEvent(raw, now = new Date()) {
   else if (eventId.length > MAX_ID) errors.push(`eventId: too long (max ${MAX_ID})`);
   else event.eventId = eventId;
 
-  if (!EVENT_TYPES.includes(raw.type)) {
-    errors.push(`type: must be one of ${EVENT_TYPES.join('|')}`);
-  } else {
-    event.type = raw.type;
-  }
+  // Type and action are validated together: each type admits a specific
+  // action set (see ACTIONS_BY_TYPE). Both halves must individually parse
+  // before the combination check says anything sensible.
+  const typeOk = EVENT_TYPES.includes(raw.type);
+  if (!typeOk) errors.push(`type: must be one of ${EVENT_TYPES.join('|')}`);
+  else event.type = raw.type;
 
   if (!ACTIONS.includes(raw.action)) {
     errors.push(`action: must be one of ${ACTIONS.join('|')}`);
+  } else if (typeOk && !ACTIONS_BY_TYPE[raw.type].includes(raw.action)) {
+    errors.push(`action: ${raw.action} is not valid for type ${raw.type}`);
   } else {
     event.action = raw.action;
   }
