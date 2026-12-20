@@ -235,9 +235,12 @@ const cases = [
           // be correlated and is rejected.
           { ...ev('conf-c20-appeal'), type: 'exception-request', action: 'blocked', relatedEventId: 'conf-c20-orig' },
           { ...ev('conf-c20-orphan'), type: 'exception-request', action: 'blocked' },
-          // A visit observes navigation: no identifier counts on it.
+          // A visit observes navigation: no identifier counts on it, and
+          // it is audit-only — 'allowed' is the only outcome a visit
+          // carries (P2-8; the mirror pins the same rule).
           { ...ev('conf-c20-visit'), type: 'visit', action: 'allowed', classes: {}, totalIdentifiers: 0, strongIdentifiers: 0 },
           { ...ev('conf-c20-visitids'), type: 'visit', action: 'allowed', classes: { pan: 1 }, totalIdentifiers: 1, strongIdentifiers: 0 },
+          { ...ev('conf-c20-visitaction'), type: 'visit', action: 'blocked', classes: {}, totalIdentifiers: 0, strongIdentifiers: 0 },
           // The scan fields describe the on-device file scan: valid on the
           // file-carrying types (drop, upload), drift anywhere else.
           { ...ev('conf-c20-dropscan'), type: 'drop', bytes: 500, scannedBytes: 400, unscannedFiles: 1 },
@@ -245,7 +248,7 @@ const cases = [
         ],
       },
     },
-    expect: { status: 200, json: { accepted: 3, invalid: 3 }, requireKeys: RESPONSE_KEYS },
+    expect: { status: 200, json: { accepted: 3, invalid: 4 }, requireKeys: RESPONSE_KEYS },
   },
   {
     name: 'empty identity strings are rejected (mirror parity)',

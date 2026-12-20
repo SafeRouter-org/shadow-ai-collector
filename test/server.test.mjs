@@ -495,9 +495,12 @@ test('per-type semantics: appeals link, visits observe, scans ride file submissi
       // An appeal that names its event is the only kind there is.
       makeEvent({ eventId: 'ok-appeal-link', type: 'exception-request', action: 'blocked', relatedEventId: 'ev-1' }),
       makeEvent({ eventId: 'bad-appeal-orphan', type: 'exception-request', action: 'blocked' }),
-      // A visit observes navigation: no identifiers on it, ever.
+      // A visit observes navigation: no identifiers on it, ever — and
+      // audit-only: the only outcome a visit can carry is 'allowed'
+      // (P2-8). The other activity types take the full outcome enum.
       makeEvent({ eventId: 'ok-visit', type: 'visit', action: 'allowed', classes: {}, totalIdentifiers: 0 }),
       makeEvent({ eventId: 'bad-visit-ids', type: 'visit', action: 'allowed', classes: { pan: 1 }, totalIdentifiers: 1 }),
+      makeEvent({ eventId: 'bad-visit-action', type: 'visit', action: 'blocked', classes: {}, totalIdentifiers: 0 }),
       // scannedBytes/unscannedFiles describe the on-device file scan;
       // drop and upload scan files, nothing else does.
       makeEvent({ eventId: 'ok-dropscan', type: 'drop', bytes: 500, scannedBytes: 400, unscannedFiles: 1 }),
@@ -506,12 +509,13 @@ test('per-type semantics: appeals link, visits observe, scans ride file submissi
     ]));
     const body = await ins.json();
     assert.equal(body.accepted, 3);
-    assert.equal(body.invalid, 4);
+    assert.equal(body.invalid, 5);
     const errors = body.errors.map((e) => e.error);
     assert.match(errors[0], /relatedEventId: required for exception-request/);
     assert.match(errors[1], /visit: must not carry identifier counts/);
-    assert.match(errors[2], /scannedBytes: only valid on upload and drop events/);
-    assert.match(errors[3], /unscannedFiles: only valid on upload and drop events/);
+    assert.match(errors[2], /action: blocked is not valid for type visit/);
+    assert.match(errors[3], /scannedBytes: only valid on upload and drop events/);
+    assert.match(errors[4], /unscannedFiles: only valid on upload and drop events/);
   } finally {
     await stop(server);
   }

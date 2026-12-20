@@ -21,13 +21,17 @@ export const ACTIONS = ['allowed', 'audited', 'warned', 'blocked'];
 // Valid type/action combinations, pinned per current reporter behavior.
 // Activity events carry the policy outcome; an exception-request carries
 // the *contested* action (the employee is appealing it), which is drawn
-// from the same enum. An explicit table rejects contract drift on either
-// side — a new type or a renamed action must land here deliberately.
+// from the same enum. A visit is audit-only — it observes navigation
+// with no identifiers on it, and the only emitter (content.js) reports
+// it with action 'allowed' — so it admits no other outcome: blocking or
+// warning a page the employee merely opened is not a thing the product
+// does. An explicit table rejects contract drift on either side — a new
+// type or a renamed action must land here deliberately.
 const ACTIONS_BY_TYPE = {
   paste: ACTIONS,
   drop: ACTIONS,
   upload: ACTIONS,
-  visit: ACTIONS,
+  visit: ['allowed'],
   // The contested action set == ACTIONS today; unknown actions are rejected.
   'exception-request': ACTIONS,
 };
