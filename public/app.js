@@ -34,7 +34,10 @@ function authHeaders() {
 async function fetchJson(url, retried = false) {
   const res = await fetch(url, { headers: authHeaders() });
   if ((res.status === 401 || res.status === 403) && !retried) {
-    const token = window.prompt('This collector requires an admin token for reads:');
+    const token = window.prompt(
+      'Admin token for reads — the operator\'s SAM_ADMIN_TOKEN, separate from the ' +
+      'browser ingest token (explained at the top of this page):'
+    );
     if (token !== null) {
       sessionStorage.setItem('samAdminToken', token);
       return fetchJson(url, true);

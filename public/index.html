@@ -12,6 +12,11 @@
     <button id="refresh" type="button">Refresh now</button>
   </header>
   <main>
+    <p class="muted small">Reads are guarded by a separate <strong>admin token</strong>
+      (<code>SAM_ADMIN_TOKEN</code>, set by the operator at deploy time): the ingest token
+      ships in every browser and by design cannot read. This tab keeps the admin token in
+      sessionStorage only; a server with no admin token configured fails reads closed (403).</p>
+
     <section id="error" class="error hidden"></section>
 
     <!-- Totals: the two windows a compliance lead actually asks about. -->
