@@ -115,13 +115,14 @@ curl -fsS https://$COLLECTOR_DOMAIN/api/stats \
 Open `https://$COLLECTOR_DOMAIN/` in a browser and paste the **admin** token
 when prompted. The dashboard keeps it in `sessionStorage` for the tab only.
 
-## 6. Point the extension at it
+## 6. Configure shadow-ai-monitor to communicate with it
 
 - **Endpoint:** `https://$COLLECTOR_DOMAIN/events`
 - **Token:** `SAM_TOKEN` (sent as `authorization: Bearer …`)
 
-Set it via the extension's managed policy (`governance.endpoint`) so it can't
-be changed per-device, or through the options page for a small rollout.
+Set these in shadow-ai-monitor's managed policy (`governance.endpoint`,
+`governance.token`) so they can't be changed per-device, or through the
+options page for a small rollout.
 
 ## Operating it
 
