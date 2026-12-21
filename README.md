@@ -211,12 +211,7 @@ what where*), so:
 - retention (`SAM_MAX_DAYS`, default 180 days) bounds how much history a
   compromise of the host exposes.
 
-## Development
-
-```sh
-node --test              # built-in test runner, in-memory store, <5s
-npm run test:conformance # black-box contract suite, against a running instance
-```
+## Deployment
 
 Single container by hand:
 
@@ -237,5 +232,12 @@ throwaway local testing only, add `-e SAM_ALLOW_UNAUTHENTICATED_INGEST=true`
 to run without a `SAM_TOKEN`.
 
 For a small team, `deploy/` wraps this in a one-command stack — Compose,
-Caddy for automatic HTTPS, a named volume and a WAL-safe backup cron. See
-**[QUICKSTART.md](QUICKSTART.md)**.
+Caddy for automatic HTTPS, a named volume and a WAL-safe backup cron.
+Follow the detailed **[QUICKSTART.md](QUICKSTART.md)**.
+
+## Development
+
+```sh
+node --test              # built-in test runner, in-memory store, <5s
+npm run test:conformance # black-box contract suite, against a running instance
+```

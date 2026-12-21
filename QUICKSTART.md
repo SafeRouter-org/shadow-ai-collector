@@ -6,7 +6,7 @@ volume for the SQLite file, and a WAL-safe backup. Sized for roughly
 
 Nothing in `server.js` changes — the collector stays on an internal Docker
 bridge and is reached only through the proxy. If you would rather run the
-service by hand, see the [Docker section of the README](README.md#development).
+service by hand, see the [Deployment section of the README](README.md#deployment).
 
 ## What you get
 
