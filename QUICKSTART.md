@@ -1,0 +1,208 @@
+# Quick start — small-team deployment
+
+A one-command stack: the collector, Caddy for automatic HTTPS, a named
+volume for the SQLite file, and a WAL-safe backup. Sized for roughly
+**10–50 people**.
+
+Nothing in `server.js` changes — the collector stays on an internal Docker
+bridge and is reached only through the proxy. If you would rather run the
+service by hand, see the [Docker section of the README](README.md#development).
+
+## What you get
+
+| Piece | Role |
+| --- | --- |
+| `deploy/docker-compose.yml` | The stack: collector + Caddy, wired together |
+| `deploy/Caddyfile` | TLS termination, HSTS and other security headers, reverse proxy |
+| `deploy/.env.example` | Copy to `.env`; holds the domain and the two tokens |
+| `deploy/backup.sh` | WAL-safe snapshot of the database (for cron) |
+
+## Prerequisites
+
+- A Linux host with Docker Engine and Compose v2 (`docker compose version`).
+- A **hostname** whose DNS `A`/`AAAA` record points at the host, for a real
+  certificate. For a LAN/VPN-only deployment you can use internal TLS
+  instead (step 3).
+- Ports **80** and **443** reachable from the public internet so Caddy can
+  complete the ACME challenge and renew automatically.
+
+## 1. Get the code
+
+```sh
+git clone https://github.com/saferouter/shadow-ai-collector.git
+cd shadow-ai-collector/deploy
+```
+
+## 2. Create the environment file
+
+```sh
+cp .env.example .env
+```
+
+Generate two **distinct** random tokens and put them in `.env`:
+
+```sh
+openssl rand -hex 32   # → SAM_TOKEN        (goes into every browser)
+openssl rand -hex 32   # → SAM_ADMIN_TOKEN  (stays with the operator)
+```
+
+Then edit `.env`:
+
+```sh
+COLLECTOR_DOMAIN=shadow-ai.example.com
+SAM_TOKEN=<the first secret>
+SAM_ADMIN_TOKEN=<the second secret>
+```
+
+Compose **refuses to start** if `SAM_TOKEN`, `SAM_ADMIN_TOKEN` or
+`COLLECTOR_DOMAIN` is missing — that is the collector's fail-closed posture
+by design, not a bug.
+
+## 3. (LAN/VPN only) switch to internal TLS
+
+If the host is not reachable from the public internet, edit
+`deploy/Caddyfile` and replace the first line — `{$COLLECTOR_DOMAIN} {` —
+with:
+
+```
+:443
+tls internal
+```
+
+Caddy will issue a certificate from its own local CA instead of ACME, and you
+reach the service at `https://<host>` (clients must trust that CA).
+
+## 4. Start it
+
+```sh
+docker compose up -d
+docker compose ps            # collector should become "healthy"
+docker compose logs -f caddy # watch the certificate being issued
+```
+
+Your data lives in the `collector-data` volume; `docker compose down` keeps
+it, `docker compose down -v` destroys it.
+
+## 5. Verify
+
+```sh
+# liveness
+curl -fsS https://$COLLECTOR_DOMAIN/health            # {"ok":true}
+
+# ingest one event with the ingest token
+curl -fsS https://$COLLECTOR_DOMAIN/events \
+  -H "authorization: Bearer $SAM_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"schemaVersion":1,"events":[{"eventId":"smoke-1","site":"example.com","type":"paste","action":"blocked"}]}'
+# → {"accepted":1,"duplicates":0,"invalid":0,"storageFailed":0,"errors":[]}
+
+# read it back with the admin token
+curl -fsS https://$COLLECTOR_DOMAIN/api/stats \
+  -H "authorization: Bearer $SAM_ADMIN_TOKEN"
+```
+
+Open `https://$COLLECTOR_DOMAIN/` in a browser and paste the **admin** token
+when prompted. The dashboard keeps it in `sessionStorage` for the tab only.
+
+## 6. Point the extension at it
+
+- **Endpoint:** `https://$COLLECTOR_DOMAIN/events`
+- **Token:** `SAM_TOKEN` (sent as `authorization: Bearer …`)
+
+Set it via the extension's managed policy (`governance.endpoint`) so it can't
+be changed per-device, or through the options page for a small rollout.
+
+## Operating it
+
+### Rotate the ingest token without dropping events
+
+`SAM_TOKEN` sits in every browser, so plan to rotate it. The old value stays
+accepted while `SAM_TOKEN_PREVIOUS` is set:
+
+1. Put the *current* token in `SAM_TOKEN_PREVIOUS`.
+2. Put the *new* token in `SAM_TOKEN`.
+3. `docker compose up -d` (recreates the collector).
+4. Roll the new token out to devices.
+5. Once every device has reported with it, clear `SAM_TOKEN_PREVIOUS` and
+   `up -d` again.
+
+Devices still on the old token answer `401`, which the agent treats as a
+*pause* — the queue is kept and delivery resumes as soon as the device picks
+up the new token. With no `SAM_TOKEN_PREVIOUS`, rotation pauses every
+not-yet-updated device until it does.
+
+### Backups
+
+The database runs in **WAL mode**, so `cp collector.db backup.db` can miss
+data still in `collector.db-wal`. Use the bundled snapshot script, which runs
+`VACUUM INTO` inside the container:
+
+```sh
+./backup.sh                            # → ./backups/collector-YYYY-MM-DD.db
+```
+
+Schedule it daily from the host's crontab:
+
+```cron
+0 3 * * * cd /opt/shadow-ai-collector/deploy && ./backup.sh >> backup.log 2>&1
+```
+
+Optionally ship `./backups/` off-host; a snapshot on the same disk does not
+survive that disk failing.
+
+### Retention
+
+`SAM_MAX_DAYS` (default `180`) deletes events older than the window on every
+startup and every 6 hours. `0` disables pruning. Lower it to bound how much
+history a host compromise exposes.
+
+### Alerts
+
+Set `SAM_SLACK_WEBHOOK` and/or `SAM_TEAMS_WEBHOOK` to get a message when a
+blocked event arrives. Delivery is fire-and-forget with no retries — the next
+blocked batch re-notifies anyway.
+
+### Upgrades
+
+```sh
+git pull
+docker compose up -d --build
+```
+
+The `collector-data` volume is preserved across rebuilds, so history survives.
+
+### Logs
+
+```sh
+docker compose logs -f collector
+docker compose logs -f caddy
+```
+
+## Security notes
+
+- Deploy **inside the perimeter** where you can — a VLAN or VPN, not the open
+  internet. The proxy just makes TLS and a hostname easy when you need them.
+- Keep **both tokens secret**. `SAM_TOKEN` is in every employee's browser;
+  `SAM_ADMIN_TOKEN` must never be shared with them.
+- **Ingest fails closed** without `SAM_TOKEN`; **reads fail closed** without
+  `SAM_ADMIN_TOKEN`. Both are enforced by the service, not the proxy.
+- The collector holds **metadata only** — counts and hostnames, never prompt
+  or file content. See the README's *Threat model* and *Honest limitations*.
+
+## Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| `refusing to start: no ingest token configured` | `SAM_TOKEN` empty in `.env` |
+| Dashboard/API returns `403 read access disabled` | `SAM_ADMIN_TOKEN` empty in `.env` |
+| Caddy can't get a certificate | DNS not pointed at the host, or ports 80/443 blocked |
+| Collector shows `unhealthy` but `/health` works | a custom `SAM_PORT` — the healthcheck follows `SAM_PORT`; re-check `.env` |
+| Events vanished after `down` | you ran `docker compose down -v`, which deletes the volume |
+| Agents keep retrying a batch | an expected `5xx` (e.g. full disk) — transient; the batch is kept, not lost |
+
+## What this is not
+
+Single-process, one SQLite file — fine for tens of browsers batching every few
+minutes, not a warehouse. If you outgrow it, the answer is a real queue and a
+datastore, not sharding this. The README's *Honest limitations* section is the
+full list.

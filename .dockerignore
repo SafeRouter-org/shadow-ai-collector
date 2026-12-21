@@ -8,3 +8,8 @@ test
 Dockerfile
 .dockerignore
 README.md
+QUICKSTART.md
+
+# Local deployment wrapper — not part of the image, and may hold a .env.
+deploy
+.env

@@ -3,3 +3,8 @@ node_modules/
 *.db-journal
 *.db-wal
 *.db-shm
+
+# Local deployment secrets and backups (deploy/.env.example is committed).
+.env
+deploy/backups/
+deploy/backup.log

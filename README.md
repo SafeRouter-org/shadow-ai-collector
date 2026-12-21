@@ -213,14 +213,24 @@ node --test              # built-in test runner, in-memory store, <5s
 npm run test:conformance # black-box contract suite, against a running instance
 ```
 
-Docker:
+Single container by hand:
 
 ```sh
 docker build -t shadow-ai-collector .
-docker run -p 8787:8787 -v collector-data:/data -e SAM_TOKEN=change-me shadow-ai-collector
+docker run -p 8787:8787 -v collector-data:/data \
+  -e SAM_TOKEN=change-me \
+  -e SAM_ADMIN_TOKEN=admin-change-me \
+  shadow-ai-collector
 ```
 
-Without `-e SAM_TOKEN=…` the container exits immediately with
-`refusing to start: no ingest token configured` — that is the fail-closed
-default, not a bug. For throwaway local testing only, add
-`-e SAM_ALLOW_UNAUTHENTICATED_INGEST=true`.
+Set **both** tokens, as in the quickstart above: without `-e SAM_TOKEN=…`
+the container exits immediately with
+`refusing to start: no ingest token configured` (the fail-closed default,
+not a bug), and without `-e SAM_ADMIN_TOKEN=…` the dashboard and every
+read API answer `403` — ingest works but nothing can be viewed. For
+throwaway local testing only, add `-e SAM_ALLOW_UNAUTHENTICATED_INGEST=true`
+to run without a `SAM_TOKEN`.
+
+For a small team, `deploy/` wraps this in a one-command stack — Compose,
+Caddy for automatic HTTPS, a named volume and a WAL-safe backup cron. See
+**[QUICKSTART.md](QUICKSTART.md)**.

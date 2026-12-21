@@ -21,7 +21,9 @@ USER node
 EXPOSE 8787
 
 # Readiness that actually exercises the process (not just an open port).
+# Check the port the server actually listens on: a deployment that sets
+# SAM_PORT would otherwise be permanently "unhealthy" while serving fine.
 HEALTHCHECK --interval=30s --timeout=3s \
-  CMD node -e "fetch('http://127.0.0.1:8787/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+  CMD node -e "fetch('http://127.0.0.1:'+(process.env.SAM_PORT||8787)+'/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
 
 CMD ["node", "server.js"]

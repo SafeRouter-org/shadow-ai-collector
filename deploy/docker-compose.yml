@@ -1,0 +1,63 @@
+# Small-team deployment: the collector plus Caddy for automatic HTTPS.
+#
+#   cd deploy
+#   cp .env.example .env      # then fill in the two tokens
+#   docker compose up -d
+#
+# Only Caddy publishes ports; the collector stays on the internal bridge and
+# is reachable only through the proxy. Nothing in server.js changes.
+
+services:
+  collector:
+    build: ..
+    container_name: saferouter-collector
+    restart: unless-stopped
+    environment:
+      - SAM_HOST=0.0.0.0
+      - SAM_PORT=8787
+      - SAM_DB=/data/collector.db
+      - SAM_TOKEN=${SAM_TOKEN:?set SAM_TOKEN in .env}
+      - SAM_TOKEN_PREVIOUS=${SAM_TOKEN_PREVIOUS:-}
+      - SAM_ADMIN_TOKEN=${SAM_ADMIN_TOKEN:?set SAM_ADMIN_TOKEN in .env}
+      - SAM_MAX_DAYS=${SAM_MAX_DAYS:-180}
+      - SAM_RATE_EVENTS=${SAM_RATE_EVENTS:-20000}
+      - SAM_SLACK_WEBHOOK=${SAM_SLACK_WEBHOOK:-}
+      - SAM_TEAMS_WEBHOOK=${SAM_TEAMS_WEBHOOK:-}
+    volumes:
+      - collector-data:/data
+    healthcheck:
+      # Exercises the process, on the port the server actually listens on.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+(process.env.SAM_PORT||8787)+'/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - internal
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: saferouter-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      - COLLECTOR_DOMAIN=${COLLECTOR_DOMAIN:?set COLLECTOR_DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      collector:
+        condition: service_healthy
+    networks:
+      - internal
+
+volumes:
+  collector-data:
+  caddy-data:
+  caddy-config:
+
+networks:
+  internal:
+    driver: bridge

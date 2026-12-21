@@ -1,0 +1,18 @@
+# Caddy terminates TLS and proxies everything to the collector. Caddy fetches
+# and renews the certificate for {$COLLECTOR_DOMAIN} automatically.
+#
+# Strictly LAN/VPN with no public DNS? Replace the first line with
+#   :443
+#   tls internal
+# so Caddy issues its own local CA certificate instead of using ACME.
+{$COLLECTOR_DOMAIN} {
+	encode gzip
+	reverse_proxy collector:8787
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+}
