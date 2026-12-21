@@ -125,6 +125,12 @@ only the **ingest** token ever goes in a browser:
 - **Token:** the `SAM_TOKEN` from `.env`, sent as
   `authorization: Bearer …`.
 
+The **`/events` path is part of the endpoint**: the collector only accepts
+ingest at that exact path, and anything else — a bare host, a typo, a
+trailing slash missing — answers `404 not found` and no event is ever
+stored. The agent keeps the batch queued and retries, so correcting the
+URL later still delivers everything that was held.
+
 `SAM_ADMIN_TOKEN` is *not* an agent setting: it guards the dashboard and
 the `/api/*` reads, and never leaves you.
 
