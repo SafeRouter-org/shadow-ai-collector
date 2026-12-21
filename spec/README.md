@@ -32,7 +32,11 @@ implementation "owns" the semantics.
   which the reference agent treats as a pause, not a loss) is
   dead-lettered by the agent, so permanent
   rejection must mean *permanently invalid input*, never a transient
-  server mood.
+  server mood. A **5xx** is the opposite: a transient server failure
+  (a full disk, a locked database surfacing as 500) is not a rejection
+  — agents keep the batch (the reference agent pauses with the queue
+  intact at its retry budget), so it must never destroy compliance
+  telemetry.
 - **CORS preflight** — agents run in browsers without host permissions
   for the collector's URL, so their `POST` (which carries
   `authorization` and `content-type` headers) is preflighted: collectors

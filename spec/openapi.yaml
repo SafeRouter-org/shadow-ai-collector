@@ -46,17 +46,21 @@ info:
       Agents reject redirects and hold the batch on any non-JSON body or
       JSON without the acknowledgement fields (for example an HTML
       captive-portal or SSO page); a `200` alone is not delivery.
-    - **Rate limits.** A fixed window of 500 events per key per minute
-      (the documented client buffer — a max-size flush always fits) with
-      `429` + `Retry-After` (seconds, ceiling) when a batch would cross
-      it. The key is the presented token, so a device still on the
-      previous token during rotation has its own bucket. The gate sits
-      after per-event validation and before storage: only events that
-      would be written consume budget, and a rejected batch consumes
-      nothing — a too-big flush must not poison the window for the next
-      legitimate one. 429 joins the auth/configuration side of the 4xx
-      split above: agents pause (queue kept) and retry after
-      Retry-After, never dead-letter.
+    - **Rate limits.** A fixed window per key — the reference collector
+      defaults to 20,000 events per minute and deployments scale it
+      (SAM_RATE_EVENTS) — with `429` + `Retry-After` (seconds, ceiling)
+      when a batch would cross it. The limit must cover the whole
+      fleet, not one client: the ingest token is shared by every
+      browser, so the traffic to admit is a post-outage backlog drain
+      (queue cap × browsers), and a limit sized for a single buffer
+      turns recovery into a 429 storm. The key is the presented token,
+      so a device still on the previous token during rotation has its
+      own bucket. The gate sits after per-event validation and before
+      storage: only events that would be written consume budget, and a
+      rejected batch consumes nothing — a too-big flush must not poison
+      the window for the next legitimate one. 429 joins the
+      auth/configuration side of the 4xx split above: agents pause
+      (queue kept) and retry after Retry-After, never dead-letter.
     - **Tolerated shapes.** The canonical body is
       `{schemaVersion, events: [...]}`; a bare single event object is
       accepted because hand-rolled reporters get this wrong constantly.
@@ -103,10 +107,11 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '429':
           description: |
-            The batch would cross the per-key window (500 events per
-            presented token per minute). Nothing from this batch was
-            stored and nothing consumed budget. `Retry-After` carries
-            whole seconds until the window rolls.
+            The batch would cross the per-key window (the configured
+            limit; the reference collector defaults to 20,000 events
+            per presented token per minute). Nothing from this batch
+            was stored and nothing consumed budget. `Retry-After`
+            carries whole seconds until the window rolls.
           headers:
             Retry-After:
               description: Seconds until the current window rolls (ceiling).
@@ -190,16 +195,16 @@ components:
         classes:
           type: object
           maxProperties: 64
-          additionalProperties: { type: integer, minimum: 0 }
-        totalIdentifiers: { type: integer, minimum: 0 }
-        strongIdentifiers: { type: integer, minimum: 0 }
+          additionalProperties: { type: integer, minimum: 0, maximum: 1000000 }
+        totalIdentifiers: { type: integer, minimum: 0, maximum: 64000000 }
+        strongIdentifiers: { type: integer, minimum: 0, maximum: 1000000 }
         strongClasses:
           type: object
           maxProperties: 64
-          additionalProperties: { type: integer, minimum: 0 }
-        bytes: { type: integer, minimum: 0 }
-        scannedBytes: { type: integer, minimum: 0 }
-        unscannedFiles: { type: integer, minimum: 0 }
+          additionalProperties: { type: integer, minimum: 0, maximum: 1000000 }
+        bytes: { type: integer, minimum: 0, maximum: 10000000000 }
+        scannedBytes: { type: integer, minimum: 0, maximum: 10000000000 }
+        unscannedFiles: { type: integer, minimum: 0, maximum: 1000000 }
         relatedEventId: { type: string, maxLength: 128 }
         deviceId: { type: [string, 'null'], maxLength: 128 }
         agentVersion: { type: string, maxLength: 64 }

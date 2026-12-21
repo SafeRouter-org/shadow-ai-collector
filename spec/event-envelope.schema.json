@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/saferouter/shadow-ai-collector/main/spec/event-envelope.schema.json",
   "title": "SafeRouter browser-agent event (v1)",
-  "description": "One metadata event reported by a SafeRouter browser agent. Metadata only: there is deliberately no field for prompt, file or matched text. Unknown fields are tolerated (dropped by the collector, never rejected) so a newer agent can talk to an older collector.",
+  "description": "One metadata event reported by a SafeRouter browser agent. Metadata only: there is deliberately no field for prompt, file or matched text. Unknown fields are tolerated (dropped by the collector, never rejected) so a newer agent can talk to an older collector. Numeric counts and byte sizes carry safe-integer caps: node:sqlite throws when reading an integer past Number.MAX_SAFE_INTEGER (~9e15), so one oversized number would break every collector read touching the row until it is deleted by hand — the caps keep stored values and window sums inside the safe range.",
   "type": "object",
   "required": ["eventId", "type", "action", "site", "classes"],
   "additionalProperties": true,
@@ -43,38 +43,43 @@
     "classes": {
       "type": "object",
       "maxProperties": 64,
-      "additionalProperties": { "type": "integer", "minimum": 0 },
-      "description": "Count per identifier class (pan, aadhaar, email, ...). Never the matched values. Keys must be lowercase class names (letters, digits, underscore, hyphen) — class names are rendered into alerts and CSV exports. 64 keys leaves headroom over the ~11 known classes without letting one event carry an unbounded dictionary."
+      "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 1000000 },
+      "description": "Count per identifier class (pan, aadhaar, email, ...). Never the matched values. Keys must be lowercase class names (letters, digits, underscore, hyphen) — class names are rendered into alerts and CSV exports. 64 keys leaves headroom over the ~11 known classes without letting one event carry an unbounded dictionary. Each count is capped at 1,000,000 (see the envelope description for why caps exist)."
     },
     "totalIdentifiers": {
       "type": "integer",
       "minimum": 0,
-      "description": "Sum of classes. Defaults to that sum when absent; a provided total must equal the class sum, and strongIdentifiers must not exceed it (rejected, not corrected — a disagreeing total would corrupt every aggregate)."
+      "maximum": 64000000,
+      "description": "Sum of classes. Defaults to that sum when absent; a provided total must equal the class sum, and strongIdentifiers must not exceed it (rejected, not corrected — a disagreeing total would corrupt every aggregate). Capped at 64 × the per-class maximum — the sum bound follows the classes cap."
     },
     "strongIdentifiers": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 1000000,
       "description": "How many matches are strong (check-digit valid, specific shape, or vouched by nearby context). Optional triage signal; enforcement counts all matches either way. When strongClasses is present, this defaults to its sum; when both are present they must agree."
     },
     "strongClasses": {
       "type": "object",
       "maxProperties": 64,
-      "additionalProperties": { "type": "integer", "minimum": 0 },
+      "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 1000000 },
       "description": "Per-class split of strongIdentifiers (strongClasses[k] <= classes[k], keys a subset of classes). Lets the collector aggregate strong counts per class without double-counting multi-class events; sum must equal strongIdentifiers when both are present. Optional — legacy reporters without it aggregate under the single-class fallback."
     },
     "bytes": {
       "type": "integer",
       "minimum": 0,
-      "description": "Length of pasted text or total size of the files. Defaults to 0 when absent so a hand-rolled reporter still validates."
+      "maximum": 10000000000,
+      "description": "Length of pasted text or total size of the files. Defaults to 0 when absent so a hand-rolled reporter still validates. Capped at 10 GB — beyond any realistic browser submission."
     },
     "scannedBytes": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 10000000000,
       "description": "Uploads only: bytes the on-device scan actually read. Less than bytes when a cap or an unscannable type left part unscanned."
     },
     "unscannedFiles": {
       "type": "integer",
       "minimum": 0,
+      "maximum": 1000000,
       "description": "Uploads only: scannable-expected files that yielded nothing. Pair with scannedBytes to see under-coverage rather than infer it."
     },
     "relatedEventId": {
