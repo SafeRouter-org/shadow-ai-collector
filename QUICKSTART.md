@@ -117,12 +117,57 @@ when prompted. The dashboard keeps it in `sessionStorage` for the tab only.
 
 ## 6. Configure shadow-ai-monitor to communicate with it
 
-- **Endpoint:** `https://$COLLECTOR_DOMAIN/events`
-- **Token:** `SAM_TOKEN` (sent as `authorization: Bearer …`)
+The browser agent (`saferouter/shadow-ai-monitor`) needs two values — and
+only the **ingest** token ever goes in a browser:
 
-Set these in shadow-ai-monitor's managed policy (`governance.endpoint`,
-`governance.token`) so they can't be changed per-device, or through the
-options page for a small rollout.
+- **Endpoint:** `https://$COLLECTOR_DOMAIN/events` — HTTPS only; the agent
+  discards a plain-`http://` endpoint.
+- **Token:** the `SAM_TOKEN` from `.env`, sent as
+  `authorization: Bearer …`.
+
+`SAM_ADMIN_TOKEN` is *not* an agent setting: it guards the dashboard and
+the `/api/*` reads, and never leaves you.
+
+### Per device (small rollout)
+
+1. Install the extension — `chrome://extensions` → Developer mode → *Load
+   unpacked* → the repo directory, or force-install it from your admin
+   console.
+2. Click the extension → **Open settings**.
+3. In **Governance system**: **Event endpoint** =
+   `https://$COLLECTOR_DOMAIN/events`, **Bearer token** = your `SAM_TOKEN`.
+   Leave **Remote policy URL** empty unless you serve a policy document.
+4. **Save.** The browser asks for site access to *only* the origins you
+   configured. Grant it → **full** delivery (requests bypass CORS; any
+   collector works). Decline → **limited** — still fine here, because the
+   collector sends permissive CORS headers. The popup shows which mode is
+   in effect.
+
+### Whole fleet (managed policy)
+
+Push the same two values as managed policy so they can't be changed
+per-device (Google Workspace: Admin console → Chrome → Settings → Users &
+browsers; Intune: the ADMX-backed extension key):
+
+```json
+{
+  "governance": {
+    "endpoint": "https://$COLLECTOR_DOMAIN/events",
+    "token": "<SAM_TOKEN from .env>"
+  }
+}
+```
+
+Managed policy wins over the options page and over any remote policy
+document; the precedence rules and the full key reference live in
+shadow-ai-monitor's `docs/POLICY.md` and `managed-schema.json`.
+
+### Verify delivery
+
+On any monitored site in the agent's registry, paste text containing a
+test identifier: expect the in-page warning toast, and the event in the
+dashboard within about a minute (the flush alarm) — or press **Send
+now** in the popup.
 
 ## Operating it
 
