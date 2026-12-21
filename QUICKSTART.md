@@ -19,7 +19,11 @@ service by hand, see the [Docker section of the README](README.md#development).
 
 ## Prerequisites
 
-- A Linux host with Docker Engine and Compose v2 (`docker compose version`).
+- Docker with Compose v2 (`docker compose version`). Any host works —
+  Docker Engine with the Compose plugin on Linux, or Docker Desktop on
+  macOS/Windows. The stack is OS-agnostic; only the scheduling and backup
+  snippets below are written for a Unix shell (see *Backups* for the
+  macOS/Windows note).
 - A **hostname** whose DNS `A`/`AAAA` record points at the host, for a real
   certificate. For a LAN/VPN-only deployment you can use internal TLS
   instead (step 3).
@@ -39,12 +43,17 @@ cd shadow-ai-collector/deploy
 cp .env.example .env
 ```
 
+(On Windows use `Copy-Item .env.example .env`.)
+
 Generate two **distinct** random tokens and put them in `.env`:
 
 ```sh
 openssl rand -hex 32   # → SAM_TOKEN        (goes into every browser)
 openssl rand -hex 32   # → SAM_ADMIN_TOKEN  (stays with the operator)
 ```
+
+`openssl` ships with Git Bash on Windows; any source of 32 random bytes will
+do — the point is that the two tokens are different.
 
 Then edit `.env`:
 
@@ -141,7 +150,9 @@ data still in `collector.db-wal`. Use the bundled snapshot script, which runs
 ./backup.sh                            # → ./backups/collector-YYYY-MM-DD.db
 ```
 
-Schedule it daily from the host's crontab:
+Schedule it daily from the host's crontab (Linux; on a Mac use `launchd`,
+on Windows the Task Scheduler — any scheduler that can run the script once
+a day):
 
 ```cron
 0 3 * * * cd /opt/shadow-ai-collector/deploy && ./backup.sh >> backup.log 2>&1
