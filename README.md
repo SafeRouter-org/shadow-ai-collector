@@ -212,8 +212,8 @@ npm run test:conformance # black-box contract suite, against a running instance
 Docker:
 
 ```sh
-docker build -t saferouter-collector .
-docker run -p 8787:8787 -v collector-data:/data -e SAM_TOKEN=change-me saferouter-collector
+docker build -t shadow-ai-collector .
+docker run -p 8787:8787 -v collector-data:/data -e SAM_TOKEN=change-me shadow-ai-collector
 ```
 
 Without `-e SAM_TOKEN=…` the container exits immediately with

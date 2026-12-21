@@ -347,13 +347,30 @@ for (const c of cases) {
     if (res.status !== c.expect.status) {
       problems.push(`status: expected ${c.expect.status}, got ${res.status}${json ? ` (${JSON.stringify(json).slice(0, 200)})` : ''}`);
     }
+    const expectsJson = Boolean(c.expect.json || c.expect.requireKeys);
+    if (expectsJson) {
+      // The acknowledgement is part of the contract: a 200 with HTML or
+      // an empty body is not delivery (agents hold the batch and retry).
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('application/json')) {
+        problems.push(`content-type: expected application/json, got "${contentType || '(missing)'}"`);
+      }
+      if (json === null) problems.push('expected a JSON response body');
+    }
     if (c.expect.json && json !== null) {
       const d = diff(c.expect.json, json);
       if (d) problems.push(d);
     }
     if (c.expect.requireKeys && json !== null) {
-      for (const k of c.expect.requireKeys) {
-        if (!(k in json)) problems.push(`missing required key "${k}"`);
+      if (typeof json !== 'object' || Array.isArray(json)) {
+        problems.push('expected a JSON object acknowledgement');
+      } else {
+        for (const k of c.expect.requireKeys) {
+          if (!(k in json)) problems.push(`missing required key "${k}"`);
+        }
+        if (!Number.isInteger(json.accepted) || json.accepted < 0) {
+          problems.push('acknowledgement accepted must be a non-negative integer');
+        }
       }
     }
     if (c.expect.hasError && json !== null && !json.error) {

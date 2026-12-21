@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/saferouter/collector/main/spec/event-envelope.schema.json",
+  "$id": "https://raw.githubusercontent.com/saferouter/shadow-ai-collector/main/spec/event-envelope.schema.json",
   "title": "SafeRouter browser-agent event (v1)",
   "description": "One metadata event reported by a SafeRouter browser agent. Metadata only: there is deliberately no field for prompt, file or matched text. Unknown fields are tolerated (dropped by the collector, never rejected) so a newer agent can talk to an older collector.",
   "type": "object",

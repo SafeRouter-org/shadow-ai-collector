@@ -19,6 +19,13 @@ implementation "owns" the semantics.
   (garbage is never a 5xx). See `openapi.yaml` and
   `event-envelope.schema.json`.
 - `GET /health` — liveness, `200 {"ok": true}`.
+- **Delivery acknowledgement:** a `200` response MUST carry
+  `content-type: application/json` and a JSON object with the v1
+  acknowledgement fields (`accepted`, `duplicates`, `invalid`,
+  `storageFailed`, `errors`). A `200` whose body is HTML, empty, or any
+  other non-acknowledgement JSON is **not** delivery: agents hold the
+  batch and retry. Collectors and proxies MUST NOT answer ingest with a
+  redirect or an HTML login/captive-portal page; agents reject redirects.
 - The delivery assumptions an agent relies on: at-least-once delivery,
   so **dedupe on `eventId` is mandatory**; a batch a collector rejects
   with 4xx (except 408/429, and the configuration-judging 401/403/404,

@@ -41,6 +41,11 @@ info:
     - **Auth.** When the deployment configures a token, requests without
       the right `Authorization: Bearer` get 401; when unconfigured the
       deployment is open and the collector warns at startup.
+    - **Acknowledgement.** A successful ingest response is `200` with
+      `content-type: application/json` and an `IngestResponse` body.
+      Agents reject redirects and hold the batch on any non-JSON body or
+      JSON without the acknowledgement fields (for example an HTML
+      captive-portal or SSO page); a `200` alone is not delivery.
     - **Rate limits.** A fixed window of 500 events per key per minute
       (the documented client buffer — a max-size flush always fits) with
       `429` + `Retry-After` (seconds, ceiling) when a batch would cross
@@ -74,7 +79,10 @@ paths:
           description: |
             Batch processed. Accepted events are durably stored (and
             handed to alerting) before the response, so 200 means
-            "accepted", not merely "received".
+            "accepted", not merely "received". The response MUST be
+            `application/json` with the `IngestResponse` acknowledgement
+            fields; agents treat non-JSON bodies and redirects as a
+            retryable delivery failure, not as acceptance.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/IngestResponse' }
