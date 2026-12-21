@@ -57,6 +57,11 @@ const CORS_HEADERS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
   'access-control-allow-headers': 'authorization, content-type',
+  // The extension has no host permissions for the collector, so the
+  // browser only exposes whitelisted headers cross-origin: without this,
+  // Retry-After on a 429 is invisible to the reporter and the
+  // server-requested wait is lost.
+  'access-control-expose-headers': 'retry-after',
   'access-control-max-age': '86400',
 };
 
@@ -75,6 +80,7 @@ const CSV_COLUMNS = [
  * @param {boolean}  [opts.allowOpenIngest] explicit opt-in to unauthenticated ingest (development); falls back to SAM_ALLOW_UNAUTHENTICATED_INGEST=true.
  * @param {string}   [opts.dbPath]    SQLite file path or ':memory:'; falls back to SAM_DB.
  * @param {number}   [opts.maxDays]   retention window in days; falls back to SAM_MAX_DAYS (default 180, 0 disables).
+ * @param {number}   [opts.rateEvents] ingest rate cap per key per minute; falls back to SAM_RATE_EVENTS (default RATE_EVENTS — fleet-sized, see ratelimit.js).
  * @param {string}   [opts.slackUrl]  falls back to SAM_SLACK_WEBHOOK.
  * @param {string}   [opts.teamsUrl]  falls back to SAM_TEAMS_WEBHOOK.
  * @param {Function} [opts.fetchImpl] injectable fetch for webhook alerts (tests).
@@ -100,8 +106,10 @@ export function createServer(opts = {}) {
   const publicDir = opts.publicDir || DEFAULT_PUBLIC_DIR;
   const log = opts.log || ((...a) => console.log('[collector]', ...a));
   // Per-key fixed-window event rate limit (1c-11; the Rust collector's
-  // design). Injectable so tests can drive exact budget arithmetic.
-  const rateLimiter = opts.rateLimiter || createRateLimiter();
+  // design). Fleet-sized by default and deployment-configurable;
+  // injectable so tests can drive exact budget arithmetic.
+  const rateEvents = Math.max(1, intOr(opt(opts.rateEvents, process.env.SAM_RATE_EVENTS, RATE_EVENTS), RATE_EVENTS));
+  const rateLimiter = opts.rateLimiter || createRateLimiter(rateEvents);
 
   // Fail closed before touching the database: an accidentally exposed
   // deployment must not come up accepting events from the whole network.
@@ -110,6 +118,20 @@ export function createServer(opts = {}) {
       'refusing to start: no ingest token configured. Set SAM_TOKEN, or set ' +
         'SAM_ALLOW_UNAUTHENTICATED_INGEST=true to deliberately run without ' +
         'ingest auth (development only).'
+    );
+  }
+
+  // The ingest token lives in every employee's browser. If the admin
+  // token is the same value, the read APIs are effectively
+  // unauthenticated — every employee could read everyone's telemetry —
+  // so refuse to start rather than run that way by accident. (These are
+  // deployment config values, not request credentials: a plain
+  // comparison is correct here.)
+  if (adminToken && (adminToken === token || (!!previousToken && adminToken === previousToken))) {
+    throw new Error(
+      'refusing to start: SAM_ADMIN_TOKEN must differ from the ingest token(s). ' +
+        'The ingest token sits in every browser; if it also read the APIs, ' +
+        'the read side would be open to everyone holding it.'
     );
   }
 
@@ -306,7 +328,7 @@ export function createServer(opts = {}) {
     if (!rateLimiter.allow(rateKeyUsed, valid.length)) {
       store.bumpCounter('rate_limited_batches');
       res.setHeader('retry-after', String(rateLimiter.retryAfter(rateKeyUsed)));
-      return sendJson(res, 429, { error: `rate limited: max ${RATE_EVENTS} events per key per minute` });
+      return sendJson(res, 429, { error: `rate limited: max ${rateEvents} events per key per minute` });
     }
 
     const stored = store.insertEvents(valid);
@@ -393,7 +415,11 @@ export function createServer(opts = {}) {
       const flagged = url.searchParams.get('flagged') === '1';
       const rows = store.listEvents({ limit, action, type, flagged, receivedAfter, cursor: page, arrival });
       const headers = {};
-      if (rows.length === limit) {
+      // The cursor continues an arrival-order walk only: following it in
+      // the default newest-first view would switch the page's ordering
+      // mid-pull and skip or repeat events. Only a walk (walk=1, or any
+      // cursor) gets the header.
+      if (arrival && rows.length === limit) {
         const last = rows[rows.length - 1];
         headers['x-next-cursor'] = encodeCursor(last.receivedAt, last.eventId);
       }
@@ -402,7 +428,7 @@ export function createServer(opts = {}) {
     if (p === '/api/events.csv') {
       const rows = store.rawEvents(CSV_CAP, receivedAfter, page, arrival);
       const extra = {};
-      if (rows.length === CSV_CAP) {
+      if (arrival && rows.length === CSV_CAP) { // walk-only cursor (see /api/events)
         extra['x-next-cursor'] = encodeCursor(rows[rows.length - 1].received_at, rows[rows.length - 1].event_id);
       }
       return sendCsv(res, rows, extra);
@@ -414,7 +440,7 @@ export function createServer(opts = {}) {
       // in JS.
       const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
       const recent = store.listEvents({ limit: OCSF_CAP, receivedAfter, cursor: page, arrival });
-      const extra = recent.length === OCSF_CAP
+      const extra = arrival && recent.length === OCSF_CAP // walk-only cursor (see /api/events)
         ? { 'x-next-cursor': encodeCursor(recent[recent.length - 1].receivedAt, recent[recent.length - 1].eventId) }
         : {};
       return sendJson(res, 200, recent.filter((e) => e.ts >= since).map(toOcsf), extra);

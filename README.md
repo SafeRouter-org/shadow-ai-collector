@@ -43,6 +43,7 @@ For local testing the dashboard is at `http://localhost:8787/`.
 | `SAM_SLACK_WEBHOOK` | _(unset)_        | Slack incoming-webhook URL for blocked-event alerts.|
 | `SAM_TEAMS_WEBHOOK` | _(unset)_        | Teams incoming-webhook URL for the same.            |
 | `SAM_MAX_DAYS`      | `180`            | Retention window; older events are deleted on startup and every 6h. `0` disables. |
+| `SAM_RATE_EVENTS`   | `20000`          | Ingest rate cap: events per key per minute (fixed window, in memory). The ingest token is shared by every browser, so the default covers a whole fleet's post-outage backlog drain, not one client's buffer; lower it on constrained deployments. |
 
 ## HTTP API
 
@@ -58,15 +59,17 @@ Export endpoints support incremental pulls in two forms:
   filtered by. A full batch can share one arrival instant, so a
   timestamp-only cursor can skip same-batch rows; the event id breaks the
   tie. Start a walk with `?limit=n&walk=1` (any cursor implies it); a full
-  page answers with an `x-next-cursor` header; the walk is done when it
-  doesn't. Cursor pages are ordered by arrival (oldest first).
+  page **of a walk** answers with an `x-next-cursor` header — the default
+  newest-first view never sends it, because the cursor orders by arrival
+  and following it there would skip or repeat events. The walk is done
+  when it doesn't. Cursor pages are ordered by arrival (oldest first).
 - **`?received_after=<ISO instant>`** — deprecated timestamp filter,
   approximate under paging; fine for simple one-shot pulls.
 
 | Method & path | Description |
 | --- | --- |
 | `OPTIONS /events` | CORS preflight, answered without auth (agents run in browsers without host permissions for the collector): 204 with `Access-Control-Allow-Origin: *` and allowed headers `authorization, content-type`. |
-| `POST /events` | Ingest. Body: `{"schemaVersion":1,"events":[…]}` — a single bare event object is also tolerated. Requires `authorization: Bearer <token>` when `SAM_TOKEN` is set. Responds `{"accepted":n,"duplicates":n,"invalid":n,"errors":[…]}`; `errors` is capped at 20 entries of `{eventId, error}` while `invalid` counts them all. Bodies over 1 MB are rejected with 413. Rate limited to 500 events per key per minute (fixed window, in memory) — a batch that would cross it gets 429 + `Retry-After` seconds and nothing is stored or consumed; the key is the presented token, so a device still on the previous token during rotation has its own bucket. |
+| `POST /events` | Ingest. Body: `{"schemaVersion":1,"events":[…]}` — a single bare event object is also tolerated. Requires `authorization: Bearer <token>` when `SAM_TOKEN` is set. Responds `{"accepted":n,"duplicates":n,"invalid":n,"storageFailed":n,"errors":[…]}`; `errors` is capped at 20 entries of `{eventId, error, kind}` — `kind` is `schema` (permanent rejection, counted in `invalid`) or `storage` (retryable, counted in `storageFailed`). Bodies over 1 MB are rejected with 413. Rate limited to 20,000 events per key per minute by default (`SAM_RATE_EVENTS` to change; fixed window, in memory) — a batch that would cross it gets 429 + `Retry-After` seconds and nothing is stored or consumed; the key is the presented token, so a device still on the previous token during rotation has its own bucket. |
 | `GET /api/stats?days=30` | Aggregates over the `days` window (1–365): `totals {events, blocked, devices}`, plus fixed `last24h` / `last7d` convenience windows, `byDay [{day, events, blocked}]`, `bySite [{site, events, blocked, topClass}]`, `byClass [{klass, events, strong}]`, and `ingest` rejection counters. |
 | `GET /api/events?limit=50&action=blocked&type=exception-request&flagged=1` | Newest-first events, `limit` capped at 500. Filters combine; `flagged=1` means *blocked or exception-request*. Returns a bare JSON array. |
 | `GET /api/events.csv` | CSV of the last 10,000 events (header row; `classes` JSON in one cell). Newest first. Cursor: `received_after`. |
@@ -192,9 +195,10 @@ what where*), so:
   `SAM_ALLOW_UNAUTHENTICATED_INGEST=true` development opt-in;
 - **rotate the ingest token** without dropping events: set `SAM_TOKEN` to
   the new value and `SAM_TOKEN_PREVIOUS` to the old one, redeploy the new
-  token to devices, then remove `SAM_TOKEN_PREVIOUS`. (The agent
-  dead-letters 401s — with a single token, rotation silently drops events
-  from every device that has not picked up the new one yet);
+  token to devices, then remove `SAM_TOKEN_PREVIOUS`. (The agent pauses on
+  401s — the queue is kept and delivery resumes when a device picks up the
+  new token; without `SAM_TOKEN_PREVIOUS`, rotation pauses every
+  not-yet-updated device until it does);
 - reads are guarded by a **separate admin token** (`SAM_ADMIN_TOKEN`) and
   fail closed when it is unset; the ingest token must never grant reads;
 - bind deliberately: the default is `127.0.0.1`; `SAM_HOST=0.0.0.0` (or the

@@ -4,19 +4,23 @@ import { createHash } from 'node:crypto';
  * Fixed-window per-key event rate limit (in memory; a restart resets it).
  *
  * Ported from the stack's Rust collector (1c-11), where the same design
- * guards the same route. The cap equals the client's documented buffer
- * size (USAGE_MAX = 500 in browser-agent/src/background/service-worker.js
- * and the OSS extension's queue cap): a max-size flush must always fit in
- * one window, or a healthy backlog becomes a guaranteed 429.
+ * guards the same route. The cap must cover the whole fleet, not one
+ * client: the ingest token is shared by every browser, so the traffic
+ * to admit is a post-outage backlog drain (per-device queue cap ×
+ * browsers). The old 500/min default — sized for a single client's
+ * buffer — turned recovery into a 429 storm (30 browsers flushing a
+ * batch of 20 each already exceed it). The reference default is
+ * fleet-sized; deployments scale it via SAM_RATE_EVENTS, and
+ * createRateLimiter takes the cap directly.
  *
  * The key is the presented ingest token's digest (rotation: a device still
  * sending SAM_TOKEN_PREVIOUS has its own bucket, which is what per-key
  * means), or the shared "open" bucket when ingest auth is opted out.
  */
-export const RATE_EVENTS = 500; // events per key per minute
+export const RATE_EVENTS = 20_000; // events per key per minute (default)
 export const RATE_WINDOW_MS = 60_000;
 
-export function createRateLimiter() {
+export function createRateLimiter(eventsPerMinute = RATE_EVENTS) {
   const hits = new Map(); // key → [windowStartMs, count]
 
   return {
@@ -31,7 +35,7 @@ export function createRateLimiter() {
         entry = [now, 0];
         hits.set(key, entry);
       }
-      if (entry[1] + events > RATE_EVENTS) return false;
+      if (entry[1] + events > eventsPerMinute) return false;
       entry[1] += events;
       return true;
     },

@@ -48,6 +48,26 @@ const MAX_SUBJECT_EMAIL = 254; // RFC 5321 limit — the agent caps at 200/254
 // 64 leaves room without letting one event carry an unbounded dictionary.
 const MAX_CLASS_KEYS = 64;
 
+// Numeric caps: counts and byte sizes must stay readable as JavaScript
+// numbers. node:sqlite throws when reading an integer beyond
+// Number.MAX_SAFE_INTEGER (~9e15), so one oversized value accepted at
+// ingest breaks every read touching that row (dashboard, CSV, OCSF)
+// until it is deleted by hand — and anyone holding the ingest token,
+// which sits in every browser, can send one. The caps sit far below
+// that bound so window sums stay in the safe range too: a per-class
+// SUM over the retention window is bounded by events × MAX_COUNT.
+const MAX_COUNT = 1_000_000; // identifiers per class per event; counter fields
+const MAX_TOTAL = MAX_CLASS_KEYS * MAX_COUNT; // totalIdentifiers is the class sum
+const MAX_BYTES = 10_000_000_000; // 10 GB — beyond any realistic browser submission
+// Per-field cap for the scalar counters: the byte fields carry the byte
+// cap, the identifier counters the count cap.
+const NUMERIC_CAPS = {
+  bytes: MAX_BYTES,
+  strongIdentifiers: MAX_COUNT,
+  scannedBytes: MAX_BYTES,
+  unscannedFiles: MAX_COUNT,
+};
+
 // Site and class keys are rendered into Slack alerts and CSV cells, where a
 // crafted string could ping a channel or inject a spreadsheet formula. Both
 // fields therefore carry a strict charset, not just a length cap.
@@ -64,8 +84,11 @@ function isPlainObject(v) {
   return v !== null && typeof v === 'object' && !Array.isArray(v);
 }
 
-function isNonNegativeInteger(v) {
-  return Number.isInteger(v) && v >= 0;
+function isSafeCount(v, max) {
+  // Safe-integer AND capped: Number.isSafeInteger alone would admit
+  // values whose window sums overflow the safe range; the cap keeps
+  // both the stored values and the aggregates readable.
+  return Number.isSafeInteger(v) && v >= 0 && v <= max;
 }
 
 /**
@@ -150,8 +173,8 @@ export function validateEvent(raw, now = new Date()) {
       let bad = false;
       for (const k of keys) {
         const v = raw.classes[k];
-        if (!isNonNegativeInteger(v)) {
-          errors.push(`classes.${k}: must be a non-negative integer`);
+        if (!isSafeCount(v, MAX_COUNT)) {
+          errors.push(`classes.${k}: must be a non-negative integer (max ${MAX_COUNT})`);
           bad = true;
           break;
         }
@@ -177,15 +200,15 @@ export function validateEvent(raw, now = new Date()) {
     : 0;
   if (raw.totalIdentifiers === undefined) {
     event.totalIdentifiers = classSum;
-  } else if (!isNonNegativeInteger(raw.totalIdentifiers)) {
-    errors.push('totalIdentifiers: must be a non-negative integer');
+  } else if (!isSafeCount(raw.totalIdentifiers, MAX_TOTAL)) {
+    errors.push(`totalIdentifiers: must be a non-negative integer (max ${MAX_TOTAL})`);
   } else if (raw.totalIdentifiers !== classSum) {
     errors.push(`totalIdentifiers: ${raw.totalIdentifiers} does not match the class sum (${classSum})`);
   } else {
     event.totalIdentifiers = raw.totalIdentifiers;
   }
 
-  for (const key of ['bytes', 'strongIdentifiers', 'scannedBytes', 'unscannedFiles']) {
+  for (const key of Object.keys(NUMERIC_CAPS)) {
     const v = raw[key];
     if (v === undefined || v === null) {
       // The extension always sends bytes; defaulting it to 0 keeps the
@@ -193,8 +216,11 @@ export function validateEvent(raw, now = new Date()) {
       if (key === 'bytes') event.bytes = 0;
       continue;
     }
-    if (!isNonNegativeInteger(v)) errors.push(`${key}: must be a non-negative integer`);
-    else event[key] = v;
+    if (!isSafeCount(v, NUMERIC_CAPS[key])) {
+      errors.push(`${key}: must be a non-negative integer (max ${NUMERIC_CAPS[key]})`);
+    } else {
+      event[key] = v;
+    }
   }
 
   // --- strongClasses: per-class strong counts (1c-2) -----------------------
@@ -215,8 +241,8 @@ export function validateEvent(raw, now = new Date()) {
         let bad = false;
         for (const k of keys) {
           const v = raw.strongClasses[k];
-          if (!isNonNegativeInteger(v)) {
-            errors.push(`strongClasses.${k}: must be a non-negative integer`);
+          if (!isSafeCount(v, MAX_COUNT)) {
+            errors.push(`strongClasses.${k}: must be a non-negative integer (max ${MAX_COUNT})`);
             bad = true;
             break;
           }

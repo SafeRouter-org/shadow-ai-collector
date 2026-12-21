@@ -357,6 +357,23 @@ test('`node server.js` exits non-zero with an actionable message when unconfigur
   assert.match(`${r.stderr}${r.stdout}`, /refusing to start/);
 });
 
+test('refuses to start when the admin token is an ingest token', async () => {
+  // The ingest token sits in every browser; if it also read the APIs,
+  // every employee could read everyone's telemetry.
+  assert.throws(
+    () => createServer({ dbPath: ':memory:', token: 'shared-secret', adminToken: 'shared-secret', log: () => {} }),
+    /refusing to start.*SAM_ADMIN_TOKEN must differ/s
+  );
+  // The rotation token counts too — it is also deployed to devices.
+  assert.throws(
+    () => createServer({ dbPath: ':memory:', token: 'current', previousToken: 'shared-secret', adminToken: 'shared-secret', log: () => {} }),
+    /refusing to start/s
+  );
+  // Distinct tokens start fine.
+  const server = createServer({ dbPath: ':memory:', token: 'current', adminToken: 'other', log: () => {} });
+  await stop(server);
+});
+
 // --- aggregation -----------------------------------------------------------
 
 // --- aggregation -----------------------------------------------------------
@@ -498,6 +515,34 @@ test('class counts must be non-negative integers', async () => {
     assert.equal(body.invalid, 2);
     const msgs = body.errors.map((e) => e.error).join(' ');
     assert.match(msgs, /classes\.pan: must be a non-negative integer/);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('oversized counts and bytes are rejected, not stored', async () => {
+  // node:sqlite throws when reading an integer past MAX_SAFE_INTEGER, so
+  // one oversized value accepted at ingest breaks every read touching the
+  // row until it is deleted by hand — and the ingest token sits in every
+  // browser. The caps reject it at the door.
+  const { server, base } = await start();
+  try {
+    const ins = await post(base, '/events', envelope([
+      makeEvent({ eventId: 'huge-bytes', bytes: 9e18 }),
+      makeEvent({ eventId: 'huge-count', classes: { pan: 9e18 }, totalIdentifiers: 9e18 }),
+      makeEvent({ eventId: 'over-cap', bytes: 10_000_000_001 }),
+      makeEvent({ eventId: 'at-cap-bytes', bytes: 10_000_000_000 }),
+      makeEvent({ eventId: 'at-cap-count', classes: { pan: 1_000_000 }, totalIdentifiers: 1_000_000 }),
+    ]));
+    const body = await ins.json();
+    assert.equal(body.invalid, 3, '9e18 bytes, a 9e18 class count, and one byte over the cap are rejected');
+    assert.equal(body.accepted, 2, 'the cap values themselves are accepted');
+    const msgs = body.errors.map((e) => e.error).join(' ');
+    assert.match(msgs, /bytes: must be a non-negative integer \(max 10000000000\)/);
+    assert.match(msgs, /classes\.pan: must be a non-negative integer \(max 1000000\)/);
+    // The regression this guards: a read of the stored rows must not throw.
+    const listed = await (await get(base, '/api/events')).json();
+    assert.ok(Array.isArray(listed) && listed.length === 2, 'every stored row reads back');
   } finally {
     await stop(server);
   }
@@ -1058,6 +1103,32 @@ test('CSV and OCSF exports honour the cursor and advertise x-next-cursor', async
   }
 });
 
+test('x-next-cursor is sent only for arrival-order walks', async () => {
+  // The cursor orders by arrival; following it in the default newest-first
+  // view would switch ordering mid-pull and skip or repeat events. The
+  // default view therefore never advertises a cursor — a walk does.
+  const { server, base } = await start();
+  try {
+    await post(base, '/events', envelope(
+      Array.from({ length: 5 }, (_, i) => makeEvent({ eventId: `nx-${i}` }))
+    ));
+
+    const plain = await get(base, '/api/events?limit=3');
+    assert.equal((await plain.json()).length, 3, 'a full default page still returns rows');
+    assert.equal(plain.headers.get('x-next-cursor'), null, 'newest-first view sends no cursor');
+
+    const walk = await get(base, '/api/events?limit=3&walk=1');
+    const cursor = walk.headers.get('x-next-cursor');
+    assert.ok(cursor, 'walk=1 full page advertises the continuation');
+
+    const second = await get(base, `/api/events?limit=3&cursor=${encodeURIComponent(cursor)}`);
+    assert.equal((await second.json()).length, 2, 'the walk finishes on the second page');
+    assert.equal(second.headers.get('x-next-cursor'), null, 'a short page ends the walk');
+  } finally {
+    await stop(server);
+  }
+});
+
 test('CSV neutralizes spreadsheet formula injection', async () => {
   const { server, base } = await start();
   try {
@@ -1224,14 +1295,15 @@ test('the rate limiter counts events per key; rejections consume nothing', () =>
 });
 
 test('rate limiting rejects the batch that crosses the window with a 429 + Retry-After', async () => {
-  const { server, base } = await start({ adminToken: 'adm' });
+  // The shipped default is fleet-sized (20k/min) and one batch is capped
+  // at 500 events, so the arithmetic is driven by an injected small cap —
+  // the same code path the default runs.
+  const { server, base } = await start({ adminToken: 'adm', rateEvents: 30 });
   try {
-    // A full window's worth of events: the documented client buffer is 500,
-    // so a max-size flush must always fit.
     const full = [];
-    for (let i = 0; i < RATE_EVENTS; i++) full.push(makeEvent({ eventId: `rl-full-${i}` }));
+    for (let i = 0; i < 30; i++) full.push(makeEvent({ eventId: `rl-full-${i}` }));
     const first = await post(base, '/events', envelope(full));
-    assert.equal((await first.json()).accepted, RATE_EVENTS);
+    assert.equal((await first.json()).accepted, 30);
 
     // The next event waits for the window: 429, Retry-After set, nothing
     // stored (the window holds exactly the first batch).
@@ -1240,11 +1312,33 @@ test('rate limiting rejects the batch that crosses the window with a 429 + Retry
     const retry = second.headers.get('retry-after');
     assert.ok(retry !== null && /^\d+$/.test(retry) && Number(retry) >= 1, `retry-after=${retry}`);
     const body = await second.json();
-    assert.match(body.error, /rate limited: max 500 events per key per minute/);
+    assert.match(body.error, /rate limited: max 30 events per key per minute/);
     // The rejected event must not have been written: the store holds only
     // the first batch's ids.
     const listed = await (await get(base, '/api/events')).json();
     assert.ok(Array.isArray(listed) && !listed.some((e) => e.eventId === 'rl-next'), 'the rejected event is not stored');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('the rate cap is configurable per deployment', () => {
+  // SAM_RATE_EVENTS / opts.rateEvents scale the fleet-sized default.
+  const rl = createRateLimiter(5);
+  assert.equal(rl.allow('k', 5), true, 'a full small window is admitted');
+  assert.equal(rl.allow('k', 1), false, 'the next event waits');
+  assert.equal(rl.allow('other', 5), true, 'per key');
+});
+
+test('Retry-After is exposed cross-origin (the extension has no host permissions)', async () => {
+  const { server, base } = await start({ adminToken: 'adm', rateEvents: 1 });
+  try {
+    await post(base, '/events', envelope([makeEvent()]));
+    const second = await post(base, '/events', envelope([makeEvent()]));
+    assert.equal(second.status, 429);
+    assert.equal(second.headers.get('access-control-expose-headers'), 'retry-after');
+    const preflight = await fetch(base + '/events', { method: 'OPTIONS' });
+    assert.equal(preflight.headers.get('access-control-expose-headers'), 'retry-after');
   } finally {
     await stop(server);
   }
