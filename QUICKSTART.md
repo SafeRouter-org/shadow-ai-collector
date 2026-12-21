@@ -39,28 +39,30 @@ cd shadow-ai-collector/deploy
 
 ## 2. Create the environment file
 
-```sh
-cp .env.example .env
-```
-
-(On Windows use `Copy-Item .env.example .env`.)
-
-Generate two **distinct** random tokens and put them in `.env`:
+Copy the template and fill in two **distinct** random tokens in one paste:
 
 ```sh
-openssl rand -hex 32   # → SAM_TOKEN        (goes into every browser)
-openssl rand -hex 32   # → SAM_ADMIN_TOKEN  (stays with the operator)
+[ -f .env ] || cp .env.example .env
+
+SAM_TOKEN="$(openssl rand -hex 32)"
+SAM_ADMIN_TOKEN="$(openssl rand -hex 32)"
+
+tmp="$(mktemp)"
+sed -e "s/^SAM_TOKEN=.*/SAM_TOKEN=${SAM_TOKEN}/" \
+    -e "s/^SAM_ADMIN_TOKEN=.*/SAM_ADMIN_TOKEN=${SAM_ADMIN_TOKEN}/" \
+    .env > "$tmp" && mv "$tmp" .env
 ```
 
-`openssl` ships with Git Bash on Windows; any source of 32 random bytes will
-do — the point is that the two tokens are different.
+It runs in any POSIX shell — Linux, macOS and Git Bash on Windows (use
+`Copy-Item` instead of `cp` in PowerShell). Writing via a temp file avoids
+the `sed -i` difference between GNU and BSD/macOS. `^SAM_TOKEN=` will not
+touch a `SAM_TOKEN_PREVIOUS=` line, and any source of 32 random bytes will
+do: the only requirement is that the two tokens differ.
 
-Then edit `.env`:
+Then set the domain in `.env` (the two tokens are already in place):
 
 ```sh
 COLLECTOR_DOMAIN=shadow-ai.example.com
-SAM_TOKEN=<the first secret>
-SAM_ADMIN_TOKEN=<the second secret>
 ```
 
 Compose **refuses to start** if `SAM_TOKEN`, `SAM_ADMIN_TOKEN` or
