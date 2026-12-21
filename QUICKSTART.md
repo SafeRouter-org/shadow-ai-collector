@@ -170,6 +170,14 @@ survive that disk failing.
 startup and every 6 hours. `0` disables pruning. Lower it to bound how much
 history a host compromise exposes.
 
+### Rate limit
+
+`SAM_RATE_EVENTS` (default `20000`) caps ingest at that many events per key
+per minute. The key is the presented token, so every browser shares one
+bucket — the default is deliberately fleet-sized so a post-outage backlog
+drain doesn't turn into a `429` storm. Lower it only on a constrained host;
+a batch over the cap gets `429` and `Retry-After`, and nothing is stored.
+
 ### Alerts
 
 Set `SAM_SLACK_WEBHOOK` and/or `SAM_TEAMS_WEBHOOK` to get a message when a

@@ -21,8 +21,9 @@ SAM_TOKEN=change-me SAM_ADMIN_TOKEN=admin-change-me node server.js
 # (set SAM_HOST=0.0.0.0 to accept connections from the network)
 ```
 
-Then point the extension at it (managed policy `governance.endpoint`, or the
-options page):
+Then configure the Shadow AI Monitor extension (`shadow-ai-monitor`) to report
+to it — via managed policy (`governance.endpoint` and `governance.token`) or
+the options page:
 
 - **Endpoint:** `https://collector.example.internal/events`
 - **Token:** the same value as `SAM_TOKEN` (sent as `authorization: Bearer …`)
