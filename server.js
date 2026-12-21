@@ -68,8 +68,8 @@ const CORS_HEADERS = {
 const CSV_COLUMNS = [
   'event_id', 'ts', 'site', 'app', 'type', 'action', 'classes',
   'total_identifiers', 'strong_identifiers', 'bytes', 'scanned_bytes',
-  'unscanned_files', 'related_event_id', 'device_id', 'agent_version',
-  'subject', 'received_at',
+  'unscanned_files', 'related_event_id', 'submission_id', 'device_id',
+  'agent_version', 'subject', 'received_at',
 ];
 
 /**

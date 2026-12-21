@@ -80,7 +80,13 @@
       "type": "integer",
       "minimum": 0,
       "maximum": 1000000,
-      "description": "Uploads only: scannable-expected files that yielded nothing. Pair with scannedBytes to see under-coverage rather than infer it."
+      "description": "Uploads only: scannable-expected files that yielded nothing. Pair with scannedBytes to see under-coverage rather than infer it. An upper bound as of the event's report: a file still being scanned when the report settled is counted here and is not corrected downwards if it finishes scanned afterwards (the addendum event never revises the count)."
+    },
+    "submissionId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "File submissions (upload, drop) only: identifies the submission, not the event. Minted once when the submission begins and carried identically by every event that submission produces — at most two (the settled report and, when a block-level match was found only after it, the delta addendum), each with its own eventId. Collectors group by (deviceId, submissionId) rather than event ordering. Absent on paste and visit, which are one-event submissions; the reference collector rejects it there. Oversize ids are rejected, not truncated: a truncated id would silently split one submission into two."
     },
     "relatedEventId": {
       "type": "string",

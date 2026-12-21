@@ -77,7 +77,7 @@ Export endpoints support incremental pulls in two forms:
 | `POST /events` | Ingest. Body: `{"schemaVersion":1,"events":[…]}` — a single bare event object is also tolerated. Requires `authorization: Bearer <token>` when `SAM_TOKEN` is set. Responds `{"accepted":n,"duplicates":n,"invalid":n,"storageFailed":n,"errors":[…]}`; `errors` is capped at 20 entries of `{eventId, error, kind}` — `kind` is `schema` (permanent rejection, counted in `invalid`) or `storage` (retryable, counted in `storageFailed`). Bodies over 1 MB are rejected with 413. Rate limited to 20,000 events per key per minute by default (`SAM_RATE_EVENTS` to change; fixed window, in memory) — a batch that would cross it gets 429 + `Retry-After` seconds and nothing is stored or consumed; the key is the presented token, so a device still on the previous token during rotation has its own bucket. |
 | `GET /api/stats?days=30` | Aggregates over the `days` window (1–365): `totals {events, blocked, devices}`, plus fixed `last24h` / `last7d` convenience windows, `byDay [{day, events, blocked}]`, `bySite [{site, events, blocked, topClass}]`, `byClass [{klass, events, strong}]`, and `ingest` rejection counters. |
 | `GET /api/events?limit=50&action=blocked&type=exception-request&flagged=1` | Newest-first events, `limit` capped at 500. Filters combine; `flagged=1` means *blocked or exception-request*. Returns a bare JSON array. |
-| `GET /api/events.csv` | CSV of the last 10,000 events (header row; `classes` JSON in one cell). Newest first. Cursor: `received_after`. |
+| `GET /api/events.csv` | CSV of the last 10,000 events (header row; `classes` JSON in one cell). Newest first. Cursor: `received_after`. Every event carries `submission_id` (upload/drop only), so a submission's two events group in the export. |
 | `GET /api/ocsf?days=30` | Array of OCSF v1.1-style findings (below), capped at 1,000, newest first. |
 | `GET /`, `/index.html`, `/app.js`, `/style.css` | The dashboard. Anything else under `/` is 404. |
 | `GET /health` | `{"ok":true}`. |
@@ -88,7 +88,9 @@ missing is coerced to server time), `site`, `app`, `type`
 (`allowed|audited|warned|blocked`), `classes` (class → count), `totalIdentifiers`,
 `strongIdentifiers`, `strongClasses` (optional per-class split of the strong
 count; sum must equal `strongIdentifiers` when both are present), `bytes`,
-`scannedBytes`, `unscannedFiles`, `relatedEventId`,
+`scannedBytes`, `unscannedFiles`, `submissionId` (upload/drop only:
+identifies the submission across the at-most-two events it reports; group
+by `deviceId` + `submissionId`), `relatedEventId`,
 `deviceId`, `agentVersion`, `subject {user, email}`.
 
 ## The contract (`spec/`)

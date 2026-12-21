@@ -597,6 +597,56 @@ test('scannedBytes must not exceed bytes', async () => {
   }
 });
 
+test('submissionId links the events of one file submission', async () => {
+  const { server, base } = await start();
+  try {
+    const SUB = '11111111-1111-4111-8111-111111111111';
+    const ins = await post(base, '/events', envelope([
+      // The settled report and its late-block addendum share the id; each
+      // keeps its own eventId.
+      makeEvent({ eventId: 'sub-report', type: 'upload', action: 'audited', submissionId: SUB }),
+      makeEvent({ eventId: 'sub-addendum', type: 'upload', action: 'blocked', classes: { pan: 1 }, totalIdentifiers: 1, submissionId: SUB }),
+      makeEvent({ eventId: 'sub-drop', type: 'drop', action: 'allowed', classes: {}, totalIdentifiers: 0, submissionId: '22222222-2222-4222-8222-222222222222' }),
+      // Paste and visit are one-event submissions: the field is drift there.
+      makeEvent({ eventId: 'bad-paste-sub', submissionId: '33333333-3333-4333-8333-333333333333' }),
+      makeEvent({ eventId: 'bad-visit-sub', type: 'visit', action: 'allowed', classes: {}, totalIdentifiers: 0, submissionId: 'x' }),
+      // Identifier discipline: empty is no id; oversize is rejected, not
+      // truncated (a truncated id would silently split one submission in
+      // two); a number is not an id.
+      makeEvent({ eventId: 'bad-empty-sub', submissionId: '' }),
+      makeEvent({ eventId: 'bad-long-sub', type: 'upload', submissionId: 's'.repeat(129) }),
+      makeEvent({ eventId: 'bad-num-sub', type: 'upload', submissionId: 42 }),
+    ]));
+    const body = await ins.json();
+    assert.equal(body.accepted, 3);
+    assert.equal(body.invalid, 5);
+    const errors = body.errors.map((e) => e.error);
+    assert.match(errors[0], /submissionId: only valid on upload and drop events/);
+    assert.match(errors[1], /submissionId: only valid on upload and drop events/);
+    assert.match(errors[2], /submissionId: must be a non-empty string/);
+    assert.match(errors[3], /submissionId: must be a string of at most 128 chars/);
+    assert.match(errors[4], /submissionId: must be a string of at most 128 chars/);
+
+    const listed = await (await get(base, '/api/events')).json();
+    const report = listed.find((e) => e.eventId === 'sub-report');
+    const addendum = listed.find((e) => e.eventId === 'sub-addendum');
+    assert.equal(report.submissionId, SUB);
+    assert.equal(addendum.submissionId, SUB, 'both events of one submission carry the same id');
+    assert.notEqual(addendum.eventId, report.eventId, 'each event keeps its own eventId');
+    assert.equal(listed.find((e) => e.eventId === 'sub-drop').submissionId, '22222222-2222-4222-8222-222222222222');
+    assert.ok(listed.every((e) => e.type !== 'upload' || e.submissionId), 'every stored upload carries the field');
+
+    // The CSV export carries the column, so an export can group a
+    // submission's events too.
+    const csv = await (await get(base, '/api/events.csv')).text();
+    const lines = csv.trimEnd().split('\r\n');
+    assert.ok(lines[0].includes('submission_id'));
+    assert.ok(lines.find((l) => l.startsWith('sub-report,'))?.includes(SUB), 'the id rides the row');
+  } finally {
+    await stop(server);
+  }
+});
+
 test('per-type semantics: appeals link, visits observe, scans ride file submissions', async () => {
   const { server, base } = await start();
   try {
@@ -719,7 +769,7 @@ test('exports CSV with a header and one row per event', async () => {
     assert.equal(lines.length, 3, 'header + 2 rows');
     assert.equal(
       lines[0],
-      'event_id,ts,site,app,type,action,classes,total_identifiers,strong_identifiers,bytes,scanned_bytes,unscanned_files,related_event_id,device_id,agent_version,subject,received_at'
+      'event_id,ts,site,app,type,action,classes,total_identifiers,strong_identifiers,bytes,scanned_bytes,unscanned_files,related_event_id,submission_id,device_id,agent_version,subject,received_at'
     );
     // Multi-class JSON lands in one quoted cell with doubled quotes.
     assert.ok(lines[1].includes('"{""aadhaar"":2,""pan"":1}"'), lines[1]);
@@ -1259,11 +1309,23 @@ test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', as
 
   const { openStore } = await import('../store.js');
   const store = openStore(path);
-  store.insertEvents([makeEvent({
-    ts: '2026-12-20T00:00:00.000Z',
-    classes: { pan: 2, email: 1 },
-    strongClasses: { pan: 1, email: 1 },
-  })]);
+  store.insertEvents([
+    makeEvent({
+      ts: '2026-12-20T00:00:00.000Z',
+      classes: { pan: 2, email: 1 },
+      strongClasses: { pan: 1, email: 1 },
+    }),
+    // The submission column migrates the same way: a post-migration insert
+    // carries it and reads it back.
+    makeEvent({
+      eventId: 'migrated-sub',
+      ts: '2026-12-20T00:00:01.000Z',
+      type: 'upload',
+      classes: {},
+      totalIdentifiers: 0,
+      submissionId: '44444444-4444-4444-8444-444444444444',
+    }),
+  ]);
   const stats = store.stats(7);
   assert.deepEqual(stats.byClass, [
     { klass: 'aadhaar', events: 1, strong: 1 },
@@ -1272,7 +1334,15 @@ test('a pre-1c-2 store migrates in place and legacy rows aggregate honestly', as
   ]);
   const listed = store.listEvents({});
   assert.equal(listed.find((e) => e.eventId === 'legacy-1').strongClasses, undefined, 'legacy rows carry no split');
+  assert.equal(listed.find((e) => e.eventId === 'migrated-sub').submissionId, '44444444-4444-4444-8444-444444444444', 'the submission column migrated too');
   store.close();
+  // The (device_id, submission_id) index exists after the migration.
+  const reopened = new DatabaseSync(path);
+  assert.ok(
+    reopened.prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_events_submission'`).get(),
+    'the submission index is created on migrated stores'
+  );
+  reopened.close();
 });
 
 // ---- 1c-11: per-key rate limits (the Rust collector's design, upstream) --

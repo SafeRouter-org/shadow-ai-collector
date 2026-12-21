@@ -8,8 +8,9 @@
  * old collectors forward-compatible instead of dead-lettering batches.
  *
  * "Cap" means truncate for free-text-ish fields (app, subject) and reject
- * for identifiers (eventId, relatedEventId, deviceId), where a truncated id
- * would silently break dedupe and exception correlation. `site` and class
+ * for identifiers (eventId, relatedEventId, deviceId, submissionId), where a
+ * truncated id would silently break dedupe and exception correlation. `site`
+ * and class
  * names are stricter still: they are rendered into Slack alerts and CSV
  * cells, so they must be a hostname and a lowercase class key — not free
  * text.
@@ -311,6 +312,23 @@ export function validateEvent(raw, now = new Date()) {
     }
   }
 
+  if (raw.submissionId !== undefined && raw.submissionId !== null) {
+    // Identifies the submission, not the event: one file submission reports
+    // at most two events (the settled report and a late-block addendum) and
+    // both carry the same submissionId, so collectors group by
+    // (deviceId, submissionId) instead of event ordering. Truncated ids
+    // would silently split one submission into two, so oversize is rejected
+    // like the other identifiers.
+    if (raw.submissionId === '') {
+      // An empty id is no id; the reporter omits the field instead.
+      errors.push('submissionId: must be a non-empty string');
+    } else if (typeof raw.submissionId !== 'string' || raw.submissionId.length > MAX_ID) {
+      errors.push(`submissionId: must be a string of at most ${MAX_ID} chars`);
+    } else {
+      event.submissionId = raw.submissionId;
+    }
+  }
+
   if (raw.deviceId !== undefined && raw.deviceId !== null) {
     if (raw.deviceId === '') {
       errors.push('deviceId: must be a non-empty string or null');
@@ -344,7 +362,11 @@ export function validateEvent(raw, now = new Date()) {
   if (event.type === 'visit' && event.totalIdentifiers !== 0) {
     errors.push('visit: must not carry identifier counts');
   }
-  for (const key of ['scannedBytes', 'unscannedFiles']) {
+  // scannedBytes/unscannedFiles describe the on-device file scan;
+  // submissionId links the events of one file submission. All three ride
+  // file submissions only — on paste, visit, or exception-request they are
+  // reporter drift.
+  for (const key of ['scannedBytes', 'unscannedFiles', 'submissionId']) {
     if (event[key] !== undefined && event.type !== 'upload' && event.type !== 'drop') {
       errors.push(`${key}: only valid on upload and drop events`);
     }

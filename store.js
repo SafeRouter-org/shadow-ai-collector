@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS events (
   scanned_bytes      INTEGER,
   unscanned_files    INTEGER,
   related_event_id   TEXT,                  -- exception-request: contested event
+  submission_id      TEXT,                  -- upload/drop: links the events of one submission
   device_id          TEXT,                  -- NULL when the profile has none
   agent_version      TEXT NOT NULL,
   subject            TEXT,                  -- JSON { user, email } when policy provides it
@@ -67,8 +68,8 @@ const INSERT_SQL = `
 INSERT INTO events (
   event_id, schema_version, ts, site, app, type, action, classes, strong_classes,
   total_identifiers, strong_identifiers, bytes, scanned_bytes, unscanned_files,
-  related_event_id, device_id, agent_version, subject, received_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  related_event_id, submission_id, device_id, agent_version, subject, received_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(event_id) DO NOTHING
 `;
 
@@ -96,6 +97,17 @@ export function openStore(path) {
   if (!columns.includes('strong_classes')) {
     db.exec('ALTER TABLE events ADD COLUMN strong_classes TEXT');
   }
+  // Same for submission_id (the submission correlation field).
+  if (!columns.includes('submission_id')) {
+    db.exec('ALTER TABLE events ADD COLUMN submission_id TEXT');
+  }
+  // Submission correlation: every event of one file submission shares
+  // (device_id, submission_id), and pastes/visits carry no submission at
+  // all — a partial index keeps their rows out of it. Created here, after
+  // the migrations, so it also lands on legacy stores whose table only
+  // just gained the column.
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_events_submission
+    ON events(device_id, submission_id) WHERE submission_id IS NOT NULL`);
 
   const insert = db.prepare(INSERT_SQL);
 
@@ -125,6 +137,7 @@ export function openStore(path) {
             e.scannedBytes === undefined ? null : e.scannedBytes,
             e.unscannedFiles === undefined ? null : e.unscannedFiles,
             e.relatedEventId === undefined ? null : e.relatedEventId,
+            e.submissionId === undefined ? null : e.submissionId,
             e.deviceId === undefined ? null : e.deviceId,
             e.agentVersion,
             e.subject === undefined ? null : JSON.stringify(e.subject),
@@ -425,6 +438,7 @@ function rowToEvent(r) {
   if (r.scanned_bytes !== null) event.scannedBytes = r.scanned_bytes;
   if (r.unscanned_files !== null) event.unscannedFiles = r.unscanned_files;
   if (r.related_event_id !== null) event.relatedEventId = r.related_event_id;
+  if (r.submission_id !== null) event.submissionId = r.submission_id;
   if (r.subject !== null) event.subject = safeJson(r.subject, undefined);
   return event;
 }

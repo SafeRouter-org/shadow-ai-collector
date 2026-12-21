@@ -251,6 +251,30 @@ const cases = [
     expect: { status: 200, json: { accepted: 3, invalid: 4 }, requireKeys: RESPONSE_KEYS },
   },
   {
+    name: 'submissionId links one file submission and is drift elsewhere',
+    req: {
+      method: 'POST', path: '/events', headers: HEADERS,
+      body: {
+        schemaVersion: 1,
+        events: [
+          // One upload may report two events (settled report + late-block
+          // addendum); both carry the same submissionId, each its own
+          // eventId. Collectors group by (deviceId, submissionId).
+          { ...ev('conf-c21-report'), type: 'upload', action: 'audited', submissionId: '11111111-1111-4111-8111-111111111111' },
+          { ...ev('conf-c21-addendum'), type: 'upload', action: 'blocked', classes: { pan: 1 }, totalIdentifiers: 1, strongIdentifiers: 0, submissionId: '11111111-1111-4111-8111-111111111111' },
+          { ...ev('conf-c21-drop'), type: 'drop', action: 'allowed', classes: {}, totalIdentifiers: 0, strongIdentifiers: 0, submissionId: '22222222-2222-4222-8222-222222222222' },
+          // Paste/visit are one-event submissions: the field is drift.
+          { ...ev('conf-c21-paste'), submissionId: '33333333-3333-4333-8333-333333333333' },
+          // Identifier discipline: empty is no id; oversize is rejected,
+          // not truncated (a truncated id would split one submission in two).
+          { ...ev('conf-c21-empty'), submissionId: '' },
+          { ...ev('conf-c21-long'), type: 'upload', submissionId: 's'.repeat(129) },
+        ],
+      },
+    },
+    expect: { status: 200, json: { accepted: 3, invalid: 3 }, requireKeys: RESPONSE_KEYS },
+  },
+  {
     name: 'empty identity strings are rejected (mirror parity)',
     req: {
       method: 'POST', path: '/events', headers: HEADERS,
