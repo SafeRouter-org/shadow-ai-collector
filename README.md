@@ -30,6 +30,10 @@ the options page:
 
 For local testing the dashboard is at `http://localhost:8787/`.
 
+That is the bare-host path; for a full small-team deployment — Docker
+Compose, automatic HTTPS and scheduled backups — follow the detailed
+**[QUICKSTART.md](QUICKSTART.md)**.
+
 ### Configuration
 
 | Env var             | Default          | Meaning                                             |
