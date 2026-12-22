@@ -224,6 +224,18 @@ components:
             The reference agent sends batches of up to 20 events once a
             minute while its queue is non-empty; the 1 MiB body cap is
             the real ceiling.
+        heartbeat:
+          type: object
+          description: |
+            Optional liveness metadata, not an event. It rides the envelope
+            so a collector that does not know it ignores it (unknown fields
+            are tolerated) and a zero-event batch stays a valid no-op. It is
+            never counted in `accepted`/`invalid`, and a malformed one MUST
+            be ignored rather than reject the batch.
+          properties:
+            deviceId: { type: string, minLength: 1, maxLength: 128 }
+            agentVersion: { type: string, maxLength: 64 }
+            ts: { type: string }
     Event:
       type: object
       required: [eventId, type, action, site, classes]

@@ -107,6 +107,18 @@ CREATE TABLE IF NOT EXISTS decisions (
   updated_at   TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_decisions_subject ON decisions(subject_kind, subject_key);
+
+-- The optional zero-event liveness batch (docs/EVENT-SCHEMA.md in the agent
+-- repo): one row per self-reported device id, so a collector can tell a
+-- silent agent from a clean estate even when no events arrive. The agent
+-- sends it as an envelope field, never as an event, so old collectors
+-- ignore it and this one records it.
+CREATE TABLE IF NOT EXISTS heartbeats (
+  device_id     TEXT PRIMARY KEY,
+  agent_version TEXT,
+  first_seen_at TEXT NOT NULL,
+  last_seen_at  TEXT NOT NULL
+);
 `;
 
 const INSERT_SQL = `
@@ -566,6 +578,27 @@ export function openStore(path) {
       d.decidedBy ?? null, d.decidedAt, d.updatedAt, d.id).changes;
   }
 
+  // --- heartbeats -----------------------------------------------------------
+
+  function recordHeartbeat({ deviceId, agentVersion, at }) {
+    db.prepare(
+      `INSERT INTO heartbeats (device_id, agent_version, first_seen_at, last_seen_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(device_id) DO UPDATE SET
+         agent_version = COALESCE(excluded.agent_version, agent_version),
+         last_seen_at = excluded.last_seen_at`
+    ).run(deviceId, agentVersion ?? null, at, at);
+  }
+
+  function listHeartbeats() {
+    return db.prepare('SELECT * FROM heartbeats ORDER BY last_seen_at DESC').all().map((r) => ({
+      deviceId: r.device_id,
+      agentVersion: r.agent_version,
+      firstSeenAt: r.first_seen_at,
+      lastSeenAt: r.last_seen_at,
+    }));
+  }
+
   function close() {
     db.close();
   }
@@ -594,6 +627,8 @@ export function openStore(path) {
     decisionById,
     listDecisions,
     replaceDecision,
+    recordHeartbeat,
+    listHeartbeats,
     close,
   };
 }

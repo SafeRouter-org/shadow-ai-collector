@@ -81,6 +81,7 @@ Export endpoints support incremental pulls in two forms:
 | `GET /api/devices` | Admin. The fleet: device id, platform, agent version, enrolled / last seen / revoked / re-enrolled. Never credential material. |
 | `POST /api/devices/:id/revoke` | Admin. That device's credential stops authenticating immediately. |
 | `POST /api/devices/:id/allow-reenrollment` | Admin. Lifts the refusal for one re-enrollment of a revoked device (the device still needs a changed enrollment token before its agent retries). |
+| `GET /api/heartbeats` | Admin. The last liveness ping per device id: `{deviceId, agentVersion, firstSeenAt, lastSeenAt}`. Fed by the optional `heartbeat` envelope field (below). |
 | `GET/POST /api/decisions` | Admin governance decisions over exception requests. `GET` lists with the *effective* status (an expired approval reports `reviewing`, `storedStatus` keeps `approved`); `?status=` filters it. `POST` creates: `{subject:{kind,key}, status, owner, reviewDue, reason, policyRef, decidedBy}`. `reviewDue` is required on `approved`. |
 | `GET/POST /api/decisions/:id` | Admin. Read one (effective status) or update it with the same fields; the stored record is never rewritten by expiry. |
 | `GET /api/stats?days=30` | Aggregates over the `days` window (1–365): `totals {events, blocked, devices}`, plus fixed `last24h` / `last7d` convenience windows, `byDay [{day, events, blocked}]`, `bySite [{site, events, blocked, topClass}]`, `byClass [{klass, events, strong}]`, and `ingest` rejection counters. |
@@ -89,6 +90,14 @@ Export endpoints support incremental pulls in two forms:
 | `GET /api/ocsf?days=30` | Array of OCSF v1.1-style findings (below), capped at 1,000, newest first. |
 | `GET /`, `/index.html`, `/app.js`, `/style.css` | The dashboard. Anything else under `/` is 404. |
 | `GET /health` | `{"ok":true}`. |
+
+The envelope may also carry an optional `heartbeat` object
+(`{deviceId, agentVersion, ts}`) next to `events`. It is liveness metadata,
+not an event: it is never validated as one, never counted in `accepted` or
+`invalid`, and a malformed one is ignored rather than rejecting the batch. A
+zero-event batch with a heartbeat is a valid no-op for any v1 collector; one
+that does not know the field simply drops it. `GET /api/heartbeats` lists the
+last ping per device.
 
 Event fields accepted (unknown fields are dropped): `eventId`, `ts` (invalid or
 missing is coerced to server time), `site`, `app`, `type`

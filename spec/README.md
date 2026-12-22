@@ -65,6 +65,15 @@ is valid. The reference implementation's admin endpoints and the agent's
 full lifecycle rules are in the collector README and the agent's
 `docs/ENROLLMENT.md`.
 
+## Optional extension: liveness heartbeat
+
+A batch envelope may carry a `heartbeat` object (`deviceId`, `agentVersion`,
+`ts`) next to `events`. It is liveness metadata, not an event: a collector
+that does not know it ignores the field (unknown envelope fields are
+tolerated), and a zero-event batch is already a valid no-op, so an agent can
+send it to any v1 collector. A collector that implements it records
+last-seen per device; it must never reject a batch for a malformed heartbeat.
+
 ## What is reference-only
 
 Read APIs (`/api/stats`, `/api/events`, `/api/events.csv`, `/api/ocsf`),

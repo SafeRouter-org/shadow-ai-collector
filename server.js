@@ -326,6 +326,21 @@ export function createServer(opts = {}) {
     }
 
     const now = new Date();
+    // Optional liveness metadata rides the envelope, never the events array:
+    // a collector that does not know the field ignores it (with no events the
+    // batch is a normal no-op), and a malformed one is ignored rather than
+    // rejecting the batch. Metadata only: device id, version, arrival time.
+    const heartbeat =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.heartbeat : null;
+    if (heartbeat && typeof heartbeat === 'object' &&
+        typeof heartbeat.deviceId === 'string' &&
+        heartbeat.deviceId.length >= 1 && heartbeat.deviceId.length <= 128) {
+      const at = now.toISOString();
+      const hbVersion =
+        typeof heartbeat.agentVersion === 'string' ? heartbeat.agentVersion.slice(0, 64) : null;
+      store.recordHeartbeat({ deviceId: heartbeat.deviceId, agentVersion: hbVersion, at });
+      if (device) store.touchDevice(device.id, hbVersion, at);
+    }
     const valid = [];
     const errors = []; // { eventId, error, kind }, capped in the response
     let invalid = 0;
@@ -591,6 +606,10 @@ export function createServer(opts = {}) {
     if (p === '/api/devices') {
       if (method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
       return sendJson(res, 200, store.listDevices());
+    }
+    if (p === '/api/heartbeats') {
+      if (method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
+      return sendJson(res, 200, store.listHeartbeats());
     }
     const deviceOp = /^\/api\/devices\/([^/]+)\/(revoke|allow-reenrollment)$/.exec(p);
     if (deviceOp) {

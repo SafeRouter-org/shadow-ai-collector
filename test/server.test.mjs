@@ -1645,3 +1645,56 @@ test('a JSON null admin body is answered, not left hanging', async () => {
     await stop(server);
   }
 });
+
+// --- heartbeat (optional envelope field) -----------------------------------
+
+test('a heartbeat batch is a no-op for events and records liveness', async () => {
+  const { server, base } = await start();
+  try {
+    const res = await post(base, '/events', {
+      schemaVersion: 1,
+      events: [],
+      heartbeat: { deviceId: 'dev-9', agentVersion: '0.6.1', ts: new Date().toISOString() },
+    });
+    assert.equal(res.status, 200, 'an old-style empty batch with an unknown field is still accepted');
+    const body = await res.json();
+    assert.equal(body.accepted, 0);
+    assert.equal(body.invalid, 0, 'a heartbeat is not an event');
+
+    assert.equal((await (await get(base, '/api/events')).json()).length, 0, 'nothing stored as an event');
+    const hb = await (await get(base, '/api/heartbeats')).json();
+    assert.equal(hb.length, 1);
+    assert.equal(hb[0].deviceId, 'dev-9');
+    assert.equal(hb[0].agentVersion, '0.6.1');
+    assert.ok(hb[0].lastSeenAt);
+    assert.equal(hb[0].firstSeenAt, hb[0].lastSeenAt);
+
+    // A second ping refreshes last_seen without a second row.
+    await post(base, '/events', { events: [], heartbeat: { deviceId: 'dev-9' } });
+    assert.equal((await (await get(base, '/api/heartbeats')).json()).length, 1);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a malformed heartbeat never rejects the batch, and a bare empty batch is a no-op', async () => {
+  const { server, base } = await start();
+  try {
+    const res = await post(base, '/events', {
+      schemaVersion: 1,
+      events: [makeEvent()],
+      heartbeat: { deviceId: 42 },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accepted, 1, 'the events are unaffected');
+    assert.equal(body.invalid, 0);
+    assert.equal((await (await get(base, '/api/heartbeats')).json()).length, 0, 'the bad ping is ignored, not stored');
+
+    const empty = await post(base, '/events', { schemaVersion: 1, events: [] });
+    assert.equal(empty.status, 200);
+    assert.equal((await empty.json()).accepted, 0);
+  } finally {
+    await stop(server);
+  }
+});
