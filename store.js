@@ -11,6 +11,7 @@
  */
 
 import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS events (
@@ -62,6 +63,50 @@ CREATE TABLE IF NOT EXISTS rejection_reasons (
   reason TEXT PRIMARY KEY,
   value  INTEGER NOT NULL
 );
+
+-- Enrollment (docs/ENROLLMENT.md in the monitor repo): an enrollment token
+-- is an invitation, a device credential is a badge. Only hashes are stored;
+-- the plaintext token/credential is shown once and never again.
+CREATE TABLE IF NOT EXISTS enrollment_tokens (
+  id          TEXT PRIMARY KEY,
+  token_hash  TEXT NOT NULL UNIQUE,      -- sha-256 hex of the bearer token
+  note        TEXT,
+  created_at  TEXT NOT NULL,
+  expires_at  TEXT,                     -- NULL = no expiry
+  revoked_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS devices (
+  id                  TEXT PRIMARY KEY,
+  device_id           TEXT NOT NULL UNIQUE, -- the agent's per-profile id
+  platform            TEXT NOT NULL,       -- browser (the only agent today)
+  agent_version       TEXT,
+  credential_hash     TEXT NOT NULL UNIQUE, -- sha-256 hex of the device credential
+  enrollment_token_id TEXT,
+  created_at          TEXT NOT NULL,
+  last_seen_at        TEXT,
+  revoked_at          TEXT,
+  reenroll_allowed    INTEGER NOT NULL DEFAULT 0,
+  reenrolled_at       TEXT
+);
+
+-- Governance decisions about exception requests (docs/GOVERNANCE.md in the
+-- monitor repo). status is the stored decision; an approval past its
+-- review_due is DERIVED as reviewing when read, never rewritten here.
+CREATE TABLE IF NOT EXISTS decisions (
+  id           TEXT PRIMARY KEY,
+  subject_kind TEXT NOT NULL,             -- tool | site | class | event
+  subject_key  TEXT NOT NULL,
+  status       TEXT NOT NULL,             -- approved | not_approved | reviewing
+  owner        TEXT,
+  review_due   TEXT,                     -- YYYY-MM-DD, required on approved
+  reason       TEXT,
+  policy_ref   TEXT,                     -- the policy change that enforces it
+  decided_by   TEXT,
+  decided_at   TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decisions_subject ON decisions(subject_kind, subject_key);
 `;
 
 const INSERT_SQL = `
@@ -391,6 +436,136 @@ export function openStore(path) {
       .map((r) => ({ reason: r.reason, count: r.value }));
   }
 
+  // --- enrollment -----------------------------------------------------------
+
+  function insertEnrollmentToken({ id, tokenHash, note, createdAt, expiresAt }) {
+    db.prepare(
+      `INSERT INTO enrollment_tokens (id, token_hash, note, created_at, expires_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(id, tokenHash, note ?? null, createdAt, expiresAt ?? null);
+  }
+
+  // Listing never returns token material, only what an operator needs to
+  // recognise and revoke an invitation.
+  function listEnrollmentTokens() {
+    return db
+      .prepare('SELECT id, note, created_at, expires_at, revoked_at FROM enrollment_tokens ORDER BY created_at DESC')
+      .all()
+      .map((r) => ({
+        id: r.id,
+        note: r.note,
+        createdAt: r.created_at,
+        expiresAt: r.expires_at,
+        revokedAt: r.revoked_at,
+      }));
+  }
+
+  function revokeEnrollmentToken(id, now = new Date().toISOString()) {
+    return db
+      .prepare('UPDATE enrollment_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL')
+      .run(now, id).changes;
+  }
+
+  function enrollmentTokenByHash(hash) {
+    return db.prepare('SELECT * FROM enrollment_tokens WHERE token_hash = ?').get(hash) || null;
+  }
+
+  /**
+   * Mint (or reissue) the credential of one browser profile.
+   *
+   * A re-enroll keeps the device row (same id, same history) and replaces
+   * its credential: the old one stops working. A revoked device is refused
+   * until an administrator allows re-enrollment, which is consumed by the
+   * next successful enroll.
+   */
+  function enrollDevice({ platform, deviceId, credentialHash, enrollmentTokenId, agentVersion, now }) {
+    const existing = db.prepare('SELECT * FROM devices WHERE device_id = ?').get(deviceId);
+    if (existing) {
+      if (existing.revoked_at && !existing.reenroll_allowed) {
+        return { refused: 'revoked', device: deviceRow(existing) };
+      }
+      db.prepare(
+        `UPDATE devices
+            SET platform = ?, agent_version = ?, credential_hash = ?, enrollment_token_id = ?,
+                last_seen_at = ?, revoked_at = NULL, reenroll_allowed = 0,
+                reenrolled_at = CASE WHEN ? THEN ? ELSE reenrolled_at END
+          WHERE id = ?`
+      ).run(platform, agentVersion ?? null, credentialHash, enrollmentTokenId ?? null,
+        now, existing.credential_hash !== credentialHash ? 1 : 0, now, existing.id);
+      return { device: deviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(existing.id)), reenrolled: true };
+    }
+    const id = randomId();
+    db.prepare(
+      `INSERT INTO devices (id, device_id, platform, agent_version, credential_hash,
+                            enrollment_token_id, created_at, last_seen_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(id, deviceId, platform, agentVersion ?? null, credentialHash, enrollmentTokenId ?? null, now, now);
+    return { device: deviceRow(db.prepare('SELECT * FROM devices WHERE id = ?').get(id)), reenrolled: false };
+  }
+
+  function deviceByCredentialHash(hash) {
+    return db.prepare('SELECT * FROM devices WHERE credential_hash = ?').get(hash) || null;
+  }
+
+  // last_seen is written at most once a minute per device: it is a fleet
+  // signal, not a per-batch ledger, and every batch otherwise costs a write.
+  function touchDevice(id, agentVersion, now = new Date().toISOString()) {
+    db.prepare(
+      `UPDATE devices
+          SET last_seen_at = ?, agent_version = COALESCE(?, agent_version)
+        WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)`
+    ).run(now, agentVersion ?? null, id, new Date(Date.parse(now) - 60_000).toISOString());
+  }
+
+  function listDevices() {
+    return db
+      .prepare('SELECT * FROM devices ORDER BY created_at DESC')
+      .all()
+      .map(deviceRow);
+  }
+
+  function revokeDevice(id, now = new Date().toISOString()) {
+    return db
+      .prepare('UPDATE devices SET revoked_at = ?, reenroll_allowed = 0 WHERE id = ? AND revoked_at IS NULL')
+      .run(now, id).changes;
+  }
+
+  function allowReenroll(id) {
+    return db
+      .prepare('UPDATE devices SET reenroll_allowed = 1 WHERE id = ? AND revoked_at IS NOT NULL')
+      .run(id).changes;
+  }
+
+  // --- governance decisions -------------------------------------------------
+
+  function insertDecision(d) {
+    db.prepare(
+      `INSERT INTO decisions (id, subject_kind, subject_key, status, owner, review_due, reason,
+                              policy_ref, decided_by, decided_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(d.id, d.subjectKind, d.subjectKey, d.status, d.owner ?? null, d.reviewDue ?? null,
+      d.reason ?? null, d.policyRef ?? null, d.decidedBy ?? null, d.decidedAt, d.createdAt, d.updatedAt);
+  }
+
+  function decisionById(id) {
+    const row = db.prepare('SELECT * FROM decisions WHERE id = ?').get(id);
+    return row ? decisionRow(row) : null;
+  }
+
+  function listDecisions() {
+    return db.prepare('SELECT * FROM decisions ORDER BY created_at DESC').all().map(decisionRow);
+  }
+
+  function replaceDecision(d) {
+    return db.prepare(
+      `UPDATE decisions
+          SET status = ?, owner = ?, review_due = ?, reason = ?, policy_ref = ?,
+              decided_by = ?, decided_at = ?, updated_at = ?
+        WHERE id = ?`
+    ).run(d.status, d.owner ?? null, d.reviewDue ?? null, d.reason ?? null, d.policyRef ?? null,
+      d.decidedBy ?? null, d.decidedAt, d.updatedAt, d.id).changes;
+  }
+
   function close() {
     db.close();
   }
@@ -405,7 +580,57 @@ export function openStore(path) {
     bumpReason,
     topReasons,
     counter,
+    insertEnrollmentToken,
+    listEnrollmentTokens,
+    revokeEnrollmentToken,
+    enrollmentTokenByHash,
+    enrollDevice,
+    deviceByCredentialHash,
+    touchDevice,
+    listDevices,
+    revokeDevice,
+    allowReenroll,
+    insertDecision,
+    decisionById,
+    listDecisions,
+    replaceDecision,
     close,
+  };
+}
+
+// Opaque row ids for devices and decisions. The credential/token material is
+// generated in the server; these ids only name rows.
+function randomId() {
+  return randomUUID();
+}
+
+function deviceRow(r) {
+  return {
+    id: r.id,
+    deviceId: r.device_id,
+    platform: r.platform,
+    agentVersion: r.agent_version,
+    createdAt: r.created_at,
+    lastSeenAt: r.last_seen_at,
+    revokedAt: r.revoked_at,
+    reenrollAllowed: Boolean(r.reenroll_allowed),
+    reenrolledAt: r.reenrolled_at,
+  };
+}
+
+function decisionRow(r) {
+  return {
+    id: r.id,
+    subject: { kind: r.subject_kind, key: r.subject_key },
+    status: r.status,
+    owner: r.owner,
+    reviewDue: r.review_due,
+    reason: r.reason,
+    policyRef: r.policy_ref,
+    decidedBy: r.decided_by,
+    decidedAt: r.decided_at,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
   };
 }
 

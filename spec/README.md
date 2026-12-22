@@ -43,6 +43,28 @@ implementation "owns" the semantics.
   MUST answer `OPTIONS /events` without requiring auth, allowing the
   `authorization` and `content-type` headers.
 
+## Optional extension: device enrollment
+
+`POST /enroll` is an **optional** addition to the contract (2026-12). It
+exchanges an enrollment token for a per-device credential that `POST
+/events` accepts in the same `Authorization` header. A collector that does
+not implement it is still conformant; the reference agent keeps working with
+the shared token. When implemented, the rules are:
+
+- the enrollment token is never accepted as an ingest bearer;
+- only hashes of enrollment tokens and device credentials are stored; the
+  plaintext credential is returned once;
+- a re-enrollment replaces the device's credential in place (the old one
+  stops working) and keeps the device row;
+- a revoked device is refused at `/enroll` until an administrator allows
+  re-enrollment;
+- the shared ingest token keeps working alongside (the migration path).
+
+The conformance suite does not cover it, because a deployment that omits it
+is valid. The reference implementation's admin endpoints and the agent's
+full lifecycle rules are in the collector README and the agent's
+`docs/ENROLLMENT.md`.
+
 ## What is reference-only
 
 Read APIs (`/api/stats`, `/api/events`, `/api/events.csv`, `/api/ocsf`),

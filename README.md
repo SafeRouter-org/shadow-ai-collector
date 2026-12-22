@@ -75,6 +75,14 @@ Export endpoints support incremental pulls in two forms:
 | --- | --- |
 | `OPTIONS /events` | CORS preflight, answered without auth (agents run in browsers without host permissions for the collector): 204 with `Access-Control-Allow-Origin: *` and allowed headers `authorization, content-type`. |
 | `POST /events` | Ingest. Body: `{"schemaVersion":1,"events":[…]}` — a single bare event object is also tolerated. Requires `authorization: Bearer <token>` when `SAM_TOKEN` is set. Responds `{"accepted":n,"duplicates":n,"invalid":n,"storageFailed":n,"errors":[…]}`; `errors` is capped at 20 entries of `{eventId, error, kind}` — `kind` is `schema` (permanent rejection, counted in `invalid`) or `storage` (retryable, counted in `storageFailed`). Bodies over 1 MB are rejected with 413. Rate limited to 20,000 events per key per minute by default (`SAM_RATE_EVENTS` to change; fixed window, in memory) — a batch that would cross it gets 429 + `Retry-After` seconds and nothing is stored or consumed; the key is the presented token, so a device still on the previous token during rotation has its own bucket. |
+| `POST /enroll` | Optional device enrollment: `authorization: Bearer <enrollment token>`, body `{schemaVersion, platform, deviceId, agentVersion}`. Answers `{schemaVersion:1, credential}` (shown once) or 401/403. The returned credential works as the `POST /events` bearer in place of the shared token. Only hashes are stored. |
+| `GET/POST /api/enrollment-tokens` | Admin. `GET` lists invitations (id, note, dates — never token material); `POST {note, ttlDays}` mints one and returns the plaintext **once**: `{id, token, note, createdAt, expiresAt}`. |
+| `POST /api/enrollment-tokens/:id/revoke` | Admin. A revoked invitation can no longer enroll. |
+| `GET /api/devices` | Admin. The fleet: device id, platform, agent version, enrolled / last seen / revoked / re-enrolled. Never credential material. |
+| `POST /api/devices/:id/revoke` | Admin. That device's credential stops authenticating immediately. |
+| `POST /api/devices/:id/allow-reenrollment` | Admin. Lifts the refusal for one re-enrollment of a revoked device (the device still needs a changed enrollment token before its agent retries). |
+| `GET/POST /api/decisions` | Admin governance decisions over exception requests. `GET` lists with the *effective* status (an expired approval reports `reviewing`, `storedStatus` keeps `approved`); `?status=` filters it. `POST` creates: `{subject:{kind,key}, status, owner, reviewDue, reason, policyRef, decidedBy}`. `reviewDue` is required on `approved`. |
+| `GET/POST /api/decisions/:id` | Admin. Read one (effective status) or update it with the same fields; the stored record is never rewritten by expiry. |
 | `GET /api/stats?days=30` | Aggregates over the `days` window (1–365): `totals {events, blocked, devices}`, plus fixed `last24h` / `last7d` convenience windows, `byDay [{day, events, blocked}]`, `bySite [{site, events, blocked, topClass}]`, `byClass [{klass, events, strong}]`, and `ingest` rejection counters. |
 | `GET /api/events?limit=50&action=blocked&type=exception-request&flagged=1` | Newest-first events, `limit` capped at 500. Filters combine; `flagged=1` means *blocked or exception-request*. Returns a bare JSON array. |
 | `GET /api/events.csv` | CSV of the last 10,000 events (header row; `classes` JSON in one cell). Newest first. Cursor: `received_after`. Every event carries `submission_id` (upload/drop only), so a submission's two events group in the export. |
@@ -163,6 +171,10 @@ exception request can be triaged against the event it contests. The page
 prompts for the admin token and keeps it in sessionStorage. Refreshes every
 30 seconds; day windows are UTC.
 
+The fleet (`/api/devices`) and governance decisions (`/api/decisions`) are
+API-only in this version: manage them with the documented endpoints until
+the dashboard grows panels for them.
+
 ## Honest limitations
 
 - **Single process, single SQLite file.** Fine for tens of browsers batching
@@ -173,10 +185,15 @@ prompts for the admin token and keeps it in sessionStorage. Refreshes every
   whatever is still in `collector.db-wal`. Use
   `sqlite3 collector.db ".backup 'backup.db'"` (or `VACUUM INTO`) for a
   consistent snapshot.
-- **One shared bearer token.** Every reporter shares it; rotating it rotates
-  everyone. There is no per-device auth, and events are therefore forgeable
-  by anyone holding the token: treat this data as **awareness telemetry,
-  not evidence-grade audit**.
+- **One shared bearer token remains the default path.** Device enrollment is
+  opt-in: without an enrollment token in policy, every reporter shares the
+  ingest token and events are forgeable by anyone holding it. With
+  enrollment, each browser profile gets its own revocable credential, but a
+  shared token configured alongside still works (the migration path), and
+  there is no per-user identity: admin actions are authenticated by the admin
+  token only, so a decision's `decidedBy` is a caller-supplied display name,
+  not a verified identity. Treat this data as **awareness telemetry, not
+  evidence-grade audit** until a portal with real accounts sits in front.
 - **No TLS.** Put a reverse proxy (Caddy/nginx) in front; the extension can
   only send tokens it trusts to an `https://` endpoint in practice.
 - **The `strong` column is approximate for old events.** Since 1c-2 events
@@ -208,6 +225,10 @@ what where*), so:
   not-yet-updated device until it does);
 - reads are guarded by a **separate admin token** (`SAM_ADMIN_TOKEN`) and
   fail closed when it is unset; the ingest token must never grant reads;
+- **enrollment secrets are stored hashed** (sha-256), the plaintext is shown
+  once, and only the admin token can mint or revoke invitations and devices.
+  A revoked device's credential stops authenticating immediately; the
+  device's row is kept so the fleet history is not silently rewritten;
 - bind deliberately: the default is `127.0.0.1`; `SAM_HOST=0.0.0.0` (or the
   Docker image) exposes the port to the network by intent;
 - retention (`SAM_MAX_DAYS`, default 180 days) bounds how much history a

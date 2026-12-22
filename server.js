@@ -15,7 +15,7 @@
 
 import http from 'node:http';
 import fs from 'node:fs/promises';
-import { timingSafeEqual } from 'node:crypto';
+import { timingSafeEqual, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { openStore } from './store.js';
 import { validateEvent, ACTIONS, EVENT_TYPES } from './validate.js';
@@ -32,10 +32,13 @@ const MAX_BODY_BYTES = 1024 * 1024;
 // headroom for future batching while bounding a single request's work.
 const MAX_BATCH_EVENTS = 500;
 const MAX_ERRORS_REPORTED = 20; // per response; `invalid` counts them all
+const MAX_ENROLL_BYTES = 16 * 1024; // enrollment bodies are tiny
+const MAX_ADMIN_BYTES = 16 * 1024;
 const EVENTS_CAP = 500;
 const CSV_CAP = 10000;
 const OCSF_CAP = 1000;
 const RETENTION_INTERVAL_MS = 6 * 60 * 60 * 1000; // sweep every 6 hours
+const DAY = 24 * 60 * 60 * 1000;
 const DEFAULT_PORT = 8787;
 
 const PUBLIC_FILES = {
@@ -235,12 +238,31 @@ export function createServer(opts = {}) {
 
   // Ingest accepts the current token and, while set, the previous one, so
   // token rotation does not silently drop events from devices that have not
-  // picked up the new token yet.
+  // picked up the new token yet. A device credential (docs/ENROLLMENT.md)
+  // works in the same place: it authenticates exactly one browser profile.
   function authorized(req) {
     if (!token) return true;
     const given = bearerOf(req);
     if (!given) return false;
-    return matches(given, token) || (!!previousToken && matches(given, previousToken));
+    if (matches(given, token) || (!!previousToken && matches(given, previousToken))) return true;
+    return Boolean(deviceFor(req));
+  }
+
+  // Only a hash of a token or credential is ever stored or compared. The
+  // plaintext is shown once, at mint, and never again.
+  function hashSecret(value) {
+    return createHash('sha256').update(String(value)).digest('hex');
+  }
+
+  // A device credential is a badge: it authenticates one browser profile for
+  // ingest and nothing else. A revoked device never authenticates, even with
+  // a credential it still holds.
+  function deviceFor(req) {
+    const given = bearerOf(req);
+    if (!given || given.length > 512) return null;
+    const row = store.deviceByCredentialHash(hashSecret(given));
+    if (!row || row.revoked_at) return null;
+    return row;
   }
 
   // Reads are guarded by a separate admin credential — the ingest token
@@ -256,6 +278,11 @@ export function createServer(opts = {}) {
       store.bumpCounter('rejected_batches');
       return sendJson(res, 401, { error: 'unauthorized' });
     }
+    // A batch authenticated by a device credential belongs to that device:
+    // its last_seen stays useful without a write per batch, and an event
+    // claiming another deviceId is spoofing, not data.
+    const device = token ? deviceFor(req) : null;
+    if (device) store.touchDevice(device.id, null);
 
     let raw;
     try {
@@ -304,9 +331,7 @@ export function createServer(opts = {}) {
     let invalid = 0;
     for (const candidate of events) {
       const v = validateEvent(candidate, now);
-      if (v.ok) {
-        valid.push(v.event);
-      } else {
+      if (!v.ok) {
         invalid += 1;
         // Per-event reason, persisted so the dashboard can show contract
         // drift as it happens (the validator's messages are a fixed
@@ -315,7 +340,22 @@ export function createServer(opts = {}) {
         if (errors.length < MAX_ERRORS_REPORTED) {
           errors.push({ eventId: candidate?.eventId ?? null, error: v.errors.join('; '), kind: 'schema' });
         }
+        continue;
       }
+      // A credential authenticates one device; it cannot report for another.
+      if (device && v.event.deviceId !== undefined && v.event.deviceId !== device.device_id) {
+        invalid += 1;
+        store.bumpReason('deviceId does not match the enrolled device');
+        if (errors.length < MAX_ERRORS_REPORTED) {
+          errors.push({
+            eventId: v.event.eventId,
+            error: 'deviceId does not match the enrolled device',
+            kind: 'schema',
+          });
+        }
+        continue;
+      }
+      valid.push(v.event);
     }
 
     // Rate limit AFTER per-event validation and BEFORE storage (the Rust
@@ -368,10 +408,233 @@ export function createServer(opts = {}) {
     return obj.schemaVersion !== undefined && obj.schemaVersion !== 1;
   }
 
-  function handleApi(url, res, req) {
+  async function readJsonBody(req, maxBytes) {
+    const raw = await readBody(req, maxBytes);
+    try {
+      return JSON.parse(raw);
+    } catch {
+      const err = new Error('invalid JSON');
+      err.statusCode = 400;
+      throw err;
+    }
+  }
+
+  // --- enrollment ----------------------------------------------------------
+  // An enrollment token is an invitation; the exchanged credential is the
+  // device's badge. Both are bearer secrets, stored only as sha-256 hashes.
+  // The contract is docs/ENROLLMENT.md in the agent repo; the agent derives
+  // this URL as the event endpoint origin + /enroll.
+  async function handleEnroll(req, res) {
+    const given = bearerOf(req);
+    if (!given) return sendJson(res, 401, { error: 'unauthorized' });
+    const invite = store.enrollmentTokenByHash(hashSecret(given));
+    if (!invite || invite.revoked_at ||
+        (invite.expires_at && Date.parse(invite.expires_at) <= Date.now())) {
+      return sendJson(res, 401, { error: 'unauthorized' });
+    }
+    let body;
+    try {
+      body = await readJsonBody(req, MAX_ENROLL_BYTES);
+    } catch (err) {
+      if (err.statusCode === 413) return sendJson(res, 413, { error: 'enrollment body exceeds 16 KB' });
+      return sendJson(res, 400, { error: 'invalid JSON' });
+    }
+    if (rejectedSchema(body)) return sendJson(res, 400, { error: 'unsupported schemaVersion' });
+    const platform = typeof body?.platform === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(body.platform)
+      ? body.platform
+      : null;
+    const deviceId = typeof body?.deviceId === 'string' &&
+      body.deviceId.length >= 1 && body.deviceId.length <= 200
+      ? body.deviceId
+      : null;
+    if (!platform || !deviceId) {
+      return sendJson(res, 400, { error: 'platform and deviceId are required' });
+    }
+    const agentVersion = typeof body.agentVersion === 'string' ? body.agentVersion.slice(0, 100) : null;
+    // The plaintext credential exists only in this response; the store keeps
+    // its hash.
+    const credential = `said_${randomBytes(32).toString('base64url')}`;
+    const result = store.enrollDevice({
+      platform,
+      deviceId,
+      credentialHash: hashSecret(credential),
+      enrollmentTokenId: invite.id,
+      agentVersion,
+      now: new Date().toISOString(),
+    });
+    if (result.refused) {
+      // The invitation is valid; the device was cut off on purpose. Only an
+      // administrator can allow it back.
+      return sendJson(res, 403, { error: 'device revoked; an administrator must allow re-enrollment' });
+    }
+    log(`device ${result.reenrolled ? 're-enrolled' : 'enrolled'}: ${result.device.id} (${platform})`);
+    return sendJson(res, 200, { schemaVersion: 1, credential });
+  }
+
+  const DECISION_STATUSES = ['approved', 'not_approved', 'reviewing'];
+  const SUBJECT_KINDS = ['tool', 'site', 'class', 'event'];
+
+  // An approval past its review date reports as reviewing, "was approved".
+  // The stored record is never rewritten: a clock ticking over is not a
+  // decision, and the history has to keep saying what a human decided.
+  function effectiveDecision(d) {
+    const today = new Date().toISOString().slice(0, 10);
+    if (d.status === 'approved' && d.reviewDue && d.reviewDue < today) {
+      const days = Math.floor((Date.parse(today) - Date.parse(d.reviewDue)) / DAY);
+      return { ...d, storedStatus: 'approved', status: 'reviewing', expired: true, expiredDays: days };
+    }
+    return { ...d, storedStatus: d.status, expired: false };
+  }
+
+  // Validate one decision body, merged over an existing record on update.
+  // Returns { error } or { record }.
+  function decisionFrom(body, existing) {
+    const src = body && typeof body === 'object' && !Array.isArray(body) ? body : {};
+    const pick = (k, fallback) => (src[k] !== undefined ? src[k] : fallback);
+    const status = pick('status', existing?.status);
+    if (!DECISION_STATUSES.includes(status)) {
+      return { error: `status must be one of ${DECISION_STATUSES.join(', ')}` };
+    }
+    const subject = pick('subject', existing?.subject);
+    const kind = subject && SUBJECT_KINDS.includes(subject.kind) ? subject.kind : null;
+    const key = subject && typeof subject.key === 'string' ? subject.key.trim() : '';
+    if (!kind || !key || key.length > 200) {
+      return { error: 'subject must be {kind: tool|site|class|event, key: 1-200 chars}' };
+    }
+    const reviewDue = pick('reviewDue', existing?.reviewDue ?? null);
+    if (reviewDue !== null && reviewDue !== '') {
+      if (typeof reviewDue !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(reviewDue) ||
+          Number.isNaN(Date.parse(reviewDue))) {
+        return { error: 'reviewDue must be YYYY-MM-DD' };
+      }
+    }
+    if (status === 'approved' && !reviewDue) {
+      return { error: 'reviewDue is required on an approved decision' };
+    }
+    const text = (k, max) => {
+      const v = pick(k, existing?.[k] ?? null);
+      if (v === null || v === undefined) return null;
+      if (typeof v !== 'string') return undefined;
+      return v.slice(0, max);
+    };
+    const owner = text('owner', 200);
+    const reason = text('reason', 2000);
+    const policyRef = text('policyRef', 500);
+    const decidedBy = text('decidedBy', 200);
+    if (owner === undefined || reason === undefined || policyRef === undefined || decidedBy === undefined) {
+      return { error: 'owner, reason, policyRef and decidedBy must be strings when present' };
+    }
+    const now = new Date().toISOString();
+    const changed = !existing ||
+      status !== existing.status || reviewDue !== existing.reviewDue || owner !== existing.owner ||
+      reason !== existing.reason || policyRef !== existing.policyRef;
+    return {
+      record: {
+        id: existing?.id || randomUUID(),
+        subjectKind: kind,
+        subjectKey: key,
+        status,
+        owner,
+        reviewDue: reviewDue || null,
+        reason,
+        policyRef,
+        decidedBy: decidedBy ?? existing?.decidedBy ?? null,
+        decidedAt: changed ? now : existing.decidedAt,
+        createdAt: existing?.createdAt || now,
+        updatedAt: now,
+      },
+    };
+  }
+
+  // Reads the body of an admin write. Returns { body } on success (a JSON
+  // `null` body is still a successful read) or null after answering an error.
+  async function readAdminBody(req, res) {
+    try {
+      return { body: await readJsonBody(req, MAX_ADMIN_BYTES) };
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, { error: err.statusCode === 413 ? 'body exceeds 16 KB' : err.message });
+      return null;
+    }
+  }
+
+  async function handleApi(url, req, res) {
     // Fail closed: no admin token configured means no reads at all.
     if (!adminToken) return sendJson(res, 403, { error: 'read access disabled: set SAM_ADMIN_TOKEN' });
     if (!authorizedAdmin(req)) return sendJson(res, 401, { error: 'unauthorized' });
+
+    const p = url.pathname;
+    const method = req.method;
+
+    // --- fleet / enrollment administration ---------------------------------
+    if (p === '/api/enrollment-tokens') {
+      if (method === 'GET') return sendJson(res, 200, store.listEnrollmentTokens());
+      if (method !== 'POST') return sendJson(res, 405, { error: 'GET or POST' });
+      const read = await readAdminBody(req, res);
+      if (!read) return;
+      const body = read.body;
+      const note = typeof body?.note === 'string' ? body.note.slice(0, 200) : '';
+      const ttlDays = clampInt(body?.ttlDays, 180, 1, 3650);
+      const token = `saie_${randomBytes(32).toString('base64url')}`;
+      const id = randomUUID();
+      const now = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + ttlDays * DAY).toISOString();
+      store.insertEnrollmentToken({ id, tokenHash: hashSecret(token), note, createdAt: now, expiresAt });
+      // The plaintext token is shown once; only its hash is stored.
+      return sendJson(res, 200, { id, token, note, createdAt: now, expiresAt });
+    }
+    const inviteOp = /^\/api\/enrollment-tokens\/([^/]+)\/revoke$/.exec(p);
+    if (inviteOp) {
+      if (method !== 'POST') return sendJson(res, 405, { error: 'POST only' });
+      const n = store.revokeEnrollmentToken(decodeURIComponent(inviteOp[1]));
+      return n ? sendJson(res, 200, { revoked: true }) : sendJson(res, 404, { error: 'not found' });
+    }
+    if (p === '/api/devices') {
+      if (method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
+      return sendJson(res, 200, store.listDevices());
+    }
+    const deviceOp = /^\/api\/devices\/([^/]+)\/(revoke|allow-reenrollment)$/.exec(p);
+    if (deviceOp) {
+      if (method !== 'POST') return sendJson(res, 405, { error: 'POST only' });
+      const id = decodeURIComponent(deviceOp[1]);
+      const n = deviceOp[2] === 'revoke' ? store.revokeDevice(id) : store.allowReenroll(id);
+      return n ? sendJson(res, 200, { ok: true }) : sendJson(res, 404, { error: 'not found' });
+    }
+
+    // --- governance decisions ----------------------------------------------
+    if (p === '/api/decisions') {
+      if (method === 'GET') {
+        const wanted = url.searchParams.get('status');
+        if (wanted && !DECISION_STATUSES.includes(wanted)) {
+          return sendJson(res, 400, { error: `unknown status: ${wanted}` });
+        }
+        let rows = store.listDecisions().map(effectiveDecision);
+        if (wanted) rows = rows.filter((d) => d.status === wanted);
+        return sendJson(res, 200, rows);
+      }
+      if (method !== 'POST') return sendJson(res, 405, { error: 'GET or POST' });
+      const read = await readAdminBody(req, res);
+      if (!read) return;
+      const parsed = decisionFrom(read.body, null);
+      if (parsed.error) return sendJson(res, 400, { error: parsed.error });
+      store.insertDecision(parsed.record);
+      return sendJson(res, 200, effectiveDecision(parsed.record));
+    }
+    const decisionOp = /^\/api\/decisions\/([^/]+)$/.exec(p);
+    if (decisionOp) {
+      const id = decodeURIComponent(decisionOp[1]);
+      const existing = store.decisionById(id);
+      if (!existing) return sendJson(res, 404, { error: 'not found' });
+      if (method === 'GET') return sendJson(res, 200, effectiveDecision(existing));
+      if (method !== 'POST') return sendJson(res, 405, { error: 'GET or POST' });
+      const read = await readAdminBody(req, res);
+      if (!read) return;
+      const parsed = decisionFrom(read.body, existing);
+      if (parsed.error) return sendJson(res, 400, { error: parsed.error });
+      store.replaceDecision(parsed.record);
+      return sendJson(res, 200, effectiveDecision(parsed.record));
+    }
+
+    if (method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
 
     // Incremental pulls have two cursor forms:
     //  - `cursor`: opaque keyset on (received_at, event_id) — collector-owned
@@ -399,7 +662,6 @@ export function createServer(opts = {}) {
     // The default view stays newest-first for the dashboard.
     const arrival = page !== undefined || url.searchParams.get('walk') === '1';
 
-    const p = url.pathname;
     if (p === '/api/stats') {
       const days = clampInt(url.searchParams.get('days'), 30, 1, 365);
       return sendJson(res, 200, store.stats(days));
@@ -522,13 +784,19 @@ export function createServer(opts = {}) {
       if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST only' });
       return handleIngest(req, res);
     }
+    if (p === '/enroll') {
+      if (req.method !== 'POST') return sendJson(res, 405, { error: 'POST only' });
+      return handleEnroll(req, res);
+    }
     if (p === '/health') {
       if (req.method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
       return sendJson(res, 200, { ok: true });
     }
     if (p.startsWith('/api/')) {
-      if (req.method !== 'GET') return sendJson(res, 405, { error: 'GET only' });
-      return handleApi(url, res, req);
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        return sendJson(res, 405, { error: 'GET or POST only' });
+      }
+      return handleApi(url, req, res);
     }
     if (req.method === 'GET') return handleStatic(p, req, res);
     return sendJson(res, 404, { error: 'not found' });

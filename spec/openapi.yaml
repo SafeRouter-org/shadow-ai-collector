@@ -1,8 +1,11 @@
 # SafeRouter browser-agent collector — v1 ingest contract (OpenAPI)
 #
 # This file is NORMATIVE for POST /events and GET /health.
-# Read APIs, dashboards and alerting are reference-collector features and
-# deliberately absent here — see spec/README.md.
+# POST /enroll is an OPTIONAL extension (device enrollment, added 2026-12):
+# a collector that implements it follows the shapes below; one that does not
+# is still conformant. Read APIs, dashboards and alerting are
+# reference-collector features and deliberately absent here — see
+# spec/README.md.
 #
 # The field-level authority is event-envelope.schema.json (same directory);
 # the schemas below are kept in sync for OpenAPI tooling.
@@ -155,6 +158,52 @@ paths:
                 required: [ok]
                 properties:
                   ok: { const: true }
+
+  /enroll:
+    post:
+      summary: Exchange an enrollment token for this device's credential (OPTIONAL extension)
+      description: |
+        Optional: a deployment that does not enroll devices ignores this
+        path. The enrollment token is an invitation and MUST NOT be accepted
+        as an ingest bearer; the credential returned here is a per-device
+        badge that POST /events accepts in the same Authorization header.
+        Collectors store only hashes of both, show the plaintext once, and
+        refuse a revoked device until an administrator allows re-enrollment.
+        The reference agent's contract (request fields, credential binding,
+        failure semantics) is docs/ENROLLMENT.md in the agent repo.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/EnrollRequest' }
+      responses:
+        '200':
+          description: Enrolled. The plaintext credential is returned once.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EnrollResponse' }
+        '400':
+          description: Bad JSON, unsupported schemaVersion, or a missing platform/deviceId.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: The enrollment token is missing, unknown, expired or revoked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: The device was revoked and an administrator has not allowed re-enrollment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '413':
+          description: Body exceeds 16 KiB.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+
 components:
   securitySchemes:
     bearerAuth:
@@ -258,3 +307,35 @@ components:
       required: [error]
       properties:
         error: { type: string }
+    EnrollRequest:
+      type: object
+      required: [platform, deviceId]
+      additionalProperties: true
+      properties:
+        schemaVersion:
+          enum: [1]
+          description: Absent means 1.
+        platform:
+          type: string
+          pattern: '^[a-z][a-z0-9_-]{0,31}$'
+          description: The agent surface. The browser extension sends `browser`.
+        deviceId:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: The agent's per-profile id, the same value its events carry.
+        agentVersion:
+          type: string
+          maxLength: 100
+    EnrollResponse:
+      type: object
+      required: [schemaVersion, credential]
+      properties:
+        schemaVersion: { const: 1 }
+        credential:
+          type: string
+          minLength: 1
+          description: Opaque bearer for POST /events. Shown once; only its hash is stored.
+        expiresAt:
+          type: string
+          description: Optional ISO instant. The agent re-enrolls after it.

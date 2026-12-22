@@ -1435,3 +1435,213 @@ test('server timeouts are explicit, not node defaults', async () => {
     await stop(server);
   }
 });
+
+// --- enrollment and fleet (docs/ENROLLMENT.md in the agent repo) -----------
+
+const SHARED = 'shared-ingest-token-0123456789';
+const bearer = (t) => ({ authorization: `Bearer ${t}` });
+
+async function mintInvite(base, body = {}) {
+  const res = await post(base, '/api/enrollment-tokens', body, ADMIN);
+  assert.equal(res.status, 200);
+  return res.json();
+}
+
+async function enroll(base, inviteToken, overrides = {}) {
+  return post(base, '/enroll', {
+    schemaVersion: 1,
+    platform: 'browser',
+    deviceId: 'profile-1',
+    agentVersion: '0.6.1',
+    ...overrides,
+  }, bearer(inviteToken));
+}
+
+test('an enrollment token is exchanged for a device credential that ingests events', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base, { note: 'pilot', ttlDays: 30 });
+    assert.match(invite.token, /^saie_/, 'the plaintext invitation is shown once');
+
+    const res = await enroll(base, invite.token);
+    assert.equal(res.status, 200);
+    const { credential } = await res.json();
+    assert.match(credential, /^said_/);
+
+    const ev = await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(credential));
+    assert.equal(ev.status, 200);
+    assert.equal((await ev.json()).accepted, 1, 'the device credential is an ingest bearer');
+
+    const shared = await post(base, '/events', envelope([makeEvent()]), bearer(SHARED));
+    assert.equal(shared.status, 200, 'the shared token keeps working alongside');
+
+    // An invitation is not a badge.
+    const wrong = await post(base, '/events', envelope([makeEvent()]), bearer(invite.token));
+    assert.equal(wrong.status, 401);
+
+    const devices = await (await get(base, '/api/devices')).json();
+    assert.equal(devices.length, 1);
+    assert.equal(devices[0].deviceId, 'profile-1');
+    assert.equal(devices[0].revokedAt, null);
+    assert.ok(devices[0].lastSeenAt, 'enrollment stamps last_seen');
+    assert.equal('credentialHash' in devices[0], false, 'never credential material');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a revoked device is refused at enroll until an administrator allows it back', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base);
+    const first = await (await enroll(base, invite.token)).json();
+    const [device] = await (await get(base, '/api/devices')).json();
+
+    assert.equal((await post(base, `/api/devices/${device.id}/revoke`, {}, ADMIN)).status, 200);
+    const afterRevoke = await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(first.credential));
+    assert.equal(afterRevoke.status, 401, 'a revoked credential never authenticates');
+    assert.equal((await enroll(base, invite.token)).status, 403, 'and the device cannot silently re-enroll');
+
+    assert.equal((await post(base, `/api/devices/${device.id}/allow-reenrollment`, {}, ADMIN)).status, 200);
+    const again = await enroll(base, invite.token);
+    assert.equal(again.status, 200);
+    const second = await again.json();
+    assert.notEqual(second.credential, first.credential);
+    assert.equal((await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(first.credential))).status, 401);
+    assert.equal((await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(second.credential))).status, 200);
+
+    const devices = await (await get(base, '/api/devices')).json();
+    assert.equal(devices.length, 1, 're-enrollment keeps the device row');
+    assert.equal(devices[0].id, device.id);
+    assert.equal(devices[0].revokedAt, null);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('re-enrolling replaces the credential in place: the old one stops working', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base);
+    const a = await (await enroll(base, invite.token)).json();
+    const [device] = await (await get(base, '/api/devices')).json();
+    const b = await (await enroll(base, invite.token)).json();
+    assert.notEqual(a.credential, b.credential);
+
+    assert.equal((await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(a.credential))).status, 401);
+    assert.equal((await post(base, '/events', envelope([makeEvent({ deviceId: 'profile-1' })]), bearer(b.credential))).status, 200);
+    const devices = await (await get(base, '/api/devices')).json();
+    assert.equal(devices.length, 1);
+    assert.equal(devices[0].id, device.id);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a device credential cannot report for another device', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base);
+    const { credential } = await (await enroll(base, invite.token)).json();
+    const res = await post(base, '/events', envelope([makeEvent({ deviceId: 'somebody-else' })]), bearer(credential));
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.accepted, 0);
+    assert.equal(body.invalid, 1);
+    assert.match(body.errors[0].error, /deviceId does not match/);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('enrollment tokens: mint needs admin, listing hides material, revoke refuses enroll', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const noAuth = await post(base, '/api/enrollment-tokens', {});
+    assert.equal(noAuth.status, 401, 'minting is an admin write');
+
+    const invite = await mintInvite(base, { note: 'n1' });
+    const list = await (await get(base, '/api/enrollment-tokens')).json();
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, invite.id);
+    assert.equal(list[0].note, 'n1');
+    assert.equal('token' in list[0] || 'tokenHash' in list[0], false, 'never token material');
+
+    assert.equal((await post(base, `/api/enrollment-tokens/${invite.id}/revoke`, {}, ADMIN)).status, 200);
+    assert.equal((await enroll(base, invite.token)).status, 401, 'a revoked invitation enrolls nothing');
+  } finally {
+    await stop(server);
+  }
+});
+
+// --- governance decisions --------------------------------------------------
+
+const decision = (overrides = {}) => ({
+  subject: { kind: 'class', key: 'pan' },
+  status: 'approved',
+  owner: 'Security',
+  reviewDue: '2030-01-01',
+  reason: 'Expected business PANs',
+  decidedBy: 'priya',
+  ...overrides,
+});
+
+test('an approval requires a review date and reports expiry without rewriting the record', async () => {
+  const { server, base } = await start();
+  try {
+    const missing = await post(base, '/api/decisions', decision({ reviewDue: null }), ADMIN);
+    assert.equal(missing.status, 400, 'no approval without an expiry');
+    assert.match((await missing.json()).error, /reviewDue is required/);
+
+    const created = await post(base, '/api/decisions', decision({ reviewDue: '2020-01-01' }), ADMIN);
+    assert.equal(created.status, 200);
+    const row = await created.json();
+    assert.equal(row.status, 'reviewing', 'an expired approval reports as reviewing');
+    assert.equal(row.storedStatus, 'approved', 'the stored decision is shown alongside');
+    assert.equal(row.expired, true);
+    assert.ok(row.expiredDays > 0);
+
+    const stored = await (await get(base, `/api/decisions/${row.id}`)).json();
+    assert.equal(stored.storedStatus, 'approved', 'reading does not rewrite history');
+
+    const reviewing = await (await get(base, '/api/decisions?status=reviewing')).json();
+    assert.equal(reviewing.length, 1);
+    const approved = await (await get(base, '/api/decisions?status=approved')).json();
+    assert.equal(approved.length, 0, 'filtering is on the effective status');
+    assert.equal((await get(base, '/api/decisions?status=bogus')).status, 400);
+
+    const updated = await (await post(base, `/api/decisions/${row.id}`, { status: 'not_approved', reviewDue: null, decidedBy: 'aman' }, ADMIN)).json();
+    assert.equal(updated.status, 'not_approved');
+    assert.equal(updated.decidedBy, 'aman');
+    assert.equal(updated.expired, false);
+    assert.equal(updated.createdAt, row.createdAt, 'the record keeps its origin');
+  } finally {
+    await stop(server);
+  }
+});
+
+test('governance decisions are admin-only writes and reads', async () => {
+  const { server, base } = await start();
+  try {
+    assert.equal((await post(base, '/api/decisions', decision())).status, 401);
+    assert.equal((await fetch(base + '/api/decisions')).status, 401);
+    assert.equal((await post(base, '/api/decisions', decision(), ADMIN)).status, 200);
+    assert.equal((await get(base, '/api/decisions')).status, 200);
+  } finally {
+    await stop(server);
+  }
+});
+
+test('a JSON null admin body is answered, not left hanging', async () => {
+  const { server, base } = await start();
+  try {
+    // null is valid JSON, so it is a successful read with an empty body:
+    // enrollment-tokens mints with defaults; a decision fails validation.
+    assert.equal((await post(base, '/api/enrollment-tokens', 'null', ADMIN)).status, 200);
+    const d = await post(base, '/api/decisions', 'null', ADMIN);
+    assert.equal(d.status, 400);
+    assert.match((await d.json()).error, /status must be one of/);
+  } finally {
+    await stop(server);
+  }
+});
