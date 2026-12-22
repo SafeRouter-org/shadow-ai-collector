@@ -1,275 +1,695 @@
-# Shadow AI Monitor — reference collector
+# Shadow AI Collector
 
-A small self-hosted service that receives the metadata events the Shadow AI
-Monitor browser extension already produces, stores them in SQLite, and serves
-a plain dashboard so a compliance lead can see shadow-AI usage by **site**,
-**identifier class**, and **action** (allowed / audited / warned / blocked).
+An open-source, self-hosted event collector for AI usage monitoring and
+governance. Maintained by [SafeRouter](https://saferouter.in).
 
-Zero runtime dependencies: Node's built-in `http` and `node:sqlite` modules
-only. No frameworks, no CDN assets — the dashboard works air-gapped, and the
-whole service is small enough to audit in one sitting.
+Shadow AI Collector receives metadata events from browser-based AI monitoring
+agents, stores them locally in SQLite, and provides a dashboard and APIs for
+security teams to understand AI usage across their organisation.
 
-**The collector holds metadata only.** The extension's event schema has no
-field for prompt or file content, and the collector would reject one that
-appeared: validation whitelists known fields and drops everything else.
+It provides a lightweight ingestion and reporting layer for shadow-AI
+activity monitoring, sensitive-information exposure events, browser-agent
+fleet visibility, policy enforcement reporting, and security analytics and
+SIEM integration.
 
-## Quickstart
+The collector is designed to be independent of any particular AI monitoring
+product. It implements a versioned event-ingestion contract that can be
+shared by different agents and collector implementations.
 
-```sh
-SAM_TOKEN=change-me SAM_ADMIN_TOKEN=admin-change-me node server.js
-# [collector] listening on http://127.0.0.1:8787
-# (set SAM_HOST=0.0.0.0 to accept connections from the network)
+[Quick start](#quick-start) · [API reference](#http-api) ·
+[Event contract](#the-event-contract) · [Deployment](#deployment) ·
+[Security](#security) · [Contributing](#contributing)
+
+Apache-2.0 licensed.
+
+---
+
+## Why Shadow AI Collector?
+
+Monitoring AI usage is only useful if organisations can reliably collect,
+store and analyse the resulting events.
+
+A browser agent may detect a sensitive-information submission, apply a local
+policy and generate an event. Organisations need somewhere to receive that
+event, preserve it, correlate it with a device or user, and make it available
+to their security systems. Shadow AI Collector provides that layer without
+requiring a large observability platform or an external SaaS service.
+
+It is designed around four principles:
+
+- **Self-hosted** — your event data remains in infrastructure you control.
+- **Metadata-only** — the collector receives detection results and activity
+  metadata, not prompts or uploaded documents.
+- **Interoperable** — a versioned event contract separates the collector
+  from individual monitoring agents.
+- **Auditable** — a small Node.js service with SQLite, **zero runtime
+  dependencies** (Node's built-in `http` and `node:sqlite` only), and a
+  documented API. The whole service is small enough to audit in one sitting.
+
+## What it provides
+
+### 1. Event ingestion
+
+Accepts versioned JSON event batches over HTTP:
+
+- Bearer-token authentication.
+- Schema validation and unknown-field filtering — the endpoint is deliberately
+  narrow: it accepts known event metadata, not arbitrary payloads.
+- Event deduplication using `eventId`.
+- At-least-once delivery compatibility and retry-friendly acknowledgements.
+- Batch ingestion (a single bare event object is also tolerated).
+- CORS preflight support for browser-based agents.
+- Rate limiting.
+- Optional device enrollment.
+
+### 2. Local event storage
+
+Events are stored in SQLite (`node:sqlite`):
+
+- Persistent local storage under the operator's control.
+- Event deduplication; event timestamps and server-side receipt timestamps.
+- Configurable retention.
+- Indexed queries and aggregation.
+- WAL mode for concurrent readers during dashboard queries.
+- CSV and OCSF exports.
+
+### 3. Security dashboard
+
+A lightweight dashboard, served directly by the collector, shows:
+
+- Total events, blocked events and distinct reporting devices.
+- Activity over the last 24 hours and seven days.
+- Activity by site and by detected identifier class.
+- The most recent blocked events and exception requests **with their
+  `relatedEventId` and subject**, so a request can be triaged against the
+  event it contests.
+
+The dashboard is intentionally simple: no external CDN or frontend framework
+dependencies, so it works in restricted or air-gapped environments. It
+prompts for the admin token, keeps it in `sessionStorage`, refreshes every
+30 seconds, and uses UTC day windows. It authenticates with the admin token,
+never the employee-facing ingest token.
+
+Device inventory and governance decisions are **API-only in this version** —
+manage them with the documented endpoints until the dashboard grows panels
+for them.
+
+### 4. Device enrollment and management
+
+Shared bearer tokens are convenient for initial deployments but not ideal for
+managing a fleet of browser agents. The optional enrollment mechanism
+provides:
+
+- One-time enrollment invitations.
+- Per-browser-profile credentials, individually revocable.
+- Device inventory with last-seen information and agent-version tracking.
+- Controlled re-enrollment after revocation.
+
+Credentials are stored as hashes; the plaintext device credential is shown
+only once, during enrollment. Shared-token authentication remains supported
+for simpler deployments and migration.
+
+### 5. Governance decisions
+
+The collector supports recording decisions against employee exception
+requests. Administrators can review requests and record approval, rejection
+or review status, assign an owner, specify a review deadline, record the
+reason and a policy reference, and record the name of the decision maker.
+
+Approved decisions require a review deadline. Expired approvals are treated
+as requiring review rather than remaining indefinitely effective (the stored
+record is never rewritten by expiry).
+
+These endpoints provide a basic governance record, not a complete enterprise
+approval workflow or authenticated multi-user administration system.
+
+### 6. SIEM integration and OCSF export
+
+The collector exposes an OCSF-style findings export, mapping incoming events
+into OCSF Data Security Finding records against the **pinned OCSF 1.6.0
+schema**. It also provides CSV export, JSON APIs, incremental event
+retrieval, stable event identifiers for deduplication, and device and subject
+information where available.
+
+The OCSF output is a pragmatic integration format, not a claim of certified
+OCSF producer conformance. See [OCSF mapping](#ocsf-mapping).
+
+---
+
+## Architecture
+
+```text
+       Browser AI monitoring agent
+                    |
+                    | HTTPS
+                    | POST /events
+                    v
+          +-------------------+
+          |  Event collector  |
+          |                   |
+          | Authentication    |
+          | Schema validation |
+          | Deduplication     |
+          | Rate limiting     |
+          +-------------------+
+                    |
+                    v
+             +-------------+
+             |   SQLite    |
+             |             |
+             | Events      |
+             | Devices     |
+             | Decisions   |
+             | Heartbeats  |
+             +-------------+
+                    |
+          +---------+---------+
+          |         |         |
+          v         v         v
+       Dashboard  REST API  Exports
+                            CSV / OCSF
+                                |
+                                v
+                         Security systems
 ```
 
-Then configure the Shadow AI Monitor extension (`shadow-ai-monitor`) to report
-to it — via managed policy (`governance.endpoint` and `governance.token`) or
-the options page:
+The collector is independent of the monitoring agent: any agent that
+implements the documented ingestion contract can send events to a compatible
+collector. The reference implementation is Node.js using built-in HTTP and
+SQLite functionality; the Rust production collector in the SafeRouter stack
+implements the same surface.
 
-- **Endpoint:** `https://collector.example.internal/events`
-- **Token:** the same value as `SAM_TOKEN` (sent as `authorization: Bearer …`)
+---
 
-For local testing the dashboard is at `http://localhost:8787/`.
+## Quick start
 
-That is the bare-host path; for a full small-team deployment — Docker
-Compose, automatic HTTPS and scheduled backups — follow the detailed
-**[QUICKSTART.md](QUICKSTART.md)**.
+### Requirements
 
-### Configuration
+- Node.js 22.13 or later (SQLite via the built-in `node:sqlite` module).
+- Docker and Docker Compose for the recommended small-team deployment.
 
-| Env var             | Default          | Meaning                                             |
-| ------------------- | ---------------- | --------------------------------------------------- |
-| `SAM_TOKEN`         | _(unset)_        | Ingest bearer token for `POST /events`. Unset ⇒ **the server refuses to start** — unauthenticated ingest must be opted into explicitly (next row), never defaulted. |
-| `SAM_ALLOW_UNAUTHENTICATED_INGEST` | `false` | Development escape hatch: `true` permits starting without `SAM_TOKEN`, with a loud startup warning. Any client that can reach the port can then submit events — never set this on an exposed deployment. |
-| `SAM_TOKEN_PREVIOUS`| _(unset)_        | Second ingest token, accepted alongside `SAM_TOKEN` during rotation; remove it once every device has the new token. |
-| `SAM_ADMIN_TOKEN`   | _(unset)_        | Read-API token (`/api/*`, dashboard data, CSV/OCSF). Unset ⇒ reads fail closed with 403 — never open. |
-| `SAM_HOST`          | `127.0.0.1`      | Listen address. The Docker image sets `SAM_HOST=0.0.0.0`; on a bare host prefer the loopback default and front it with a proxy. |
-| `SAM_PORT`          | `8787`           | Listen port.                                        |
-| `SAM_DB`            | `./collector.db` | SQLite file path (`:memory:` for ephemeral).        |
-| `SAM_SLACK_WEBHOOK` | _(unset)_        | Slack incoming-webhook URL for blocked-event alerts.|
-| `SAM_TEAMS_WEBHOOK` | _(unset)_        | Teams incoming-webhook URL for the same.            |
-| `SAM_MAX_DAYS`      | `180`            | Retention window; older events are deleted on startup and every 6h. `0` disables. |
-| `SAM_RATE_EVENTS`   | `20000`          | Ingest rate cap: events per key per minute (fixed window, in memory). The ingest token is shared by every browser, so the default covers a whole fleet's post-outage backlog drain, not one client's buffer; lower it on constrained deployments. |
+### Option A: run directly with Node.js
+
+```sh
+git clone https://github.com/saferouter/shadow-ai-collector.git
+cd shadow-ai-collector
+
+SAM_TOKEN=change-me \
+SAM_ADMIN_TOKEN=admin-change-me \
+node server.js
+```
+
+The collector listens on `http://127.0.0.1:8787`. Open the dashboard at
+`http://localhost:8787/` and authenticate with the admin token.
+
+> **Important:** the ingest and admin tokens serve different purposes. The
+> ingest token is used by browser agents; the admin token protects the
+> dashboard and read APIs.
+
+### Option B: small-team deployment with Docker Compose
+
+The supplied Compose stack includes the collector, a Caddy reverse proxy with
+automatic HTTPS, persistent SQLite storage and WAL-safe scheduled backups.
+
+```sh
+git clone https://github.com/saferouter/shadow-ai-collector.git
+cd shadow-ai-collector/deploy
+
+cp .env.example .env
+
+# generate two DISTINCT random tokens
+openssl rand -hex 32
+openssl rand -hex 32
+# set them as SAM_TOKEN and SAM_ADMIN_TOKEN in .env
+# and configure your collector hostname: COLLECTOR_DOMAIN=collector.example.com
+
+docker compose up -d
+docker compose ps
+curl -fsS https://collector.example.com/health
+```
+
+Open `https://collector.example.com/` — the dashboard prompts for the admin
+token. For the complete procedure, LAN/VPN-only configuration, backups,
+upgrades and browser-agent setup, see [QUICKSTART.md](QUICKSTART.md).
+
+---
+
+## Connecting a monitoring agent
+
+Shadow AI Collector is not restricted to Shadow AI Monitor — any compatible
+agent can send events to it.
+
+For Shadow AI Monitor, configure:
+
+| Setting        | Value                                        |
+| -------------- | -------------------------------------------- |
+| Event endpoint | `https://collector.example.com/events`        |
+| Bearer token   | Value of `SAM_TOKEN`                          |
+| Admin token    | Never configured in the browser agent         |
+
+The endpoint must include `/events`. The agent sends:
+
+```text
+POST /events
+Authorization: Bearer <ingest-token>
+Content-Type: application/json
+```
+
+Example event envelope:
+
+```json
+{
+  "schemaVersion": 1,
+  "events": [
+    {
+      "schemaVersion": 1,
+      "eventId": "event-id",
+      "ts": "2026-12-22T10:00:00Z",
+      "site": "chatgpt.com",
+      "app": "ChatGPT",
+      "type": "paste",
+      "action": "blocked",
+      "classes": { "pan": 2 },
+      "totalIdentifiers": 2,
+      "bytes": 120,
+      "deviceId": "device-id",
+      "agentVersion": "0.7.0"
+    }
+  ]
+}
+```
+
+The collector validates incoming events, stores accepted events and returns a
+structured acknowledgement:
+
+```json
+{
+  "accepted": 1,
+  "duplicates": 0,
+  "invalid": 0,
+  "storageFailed": 0,
+  "errors": []
+}
+```
+
+The acknowledgement is important: agents must distinguish successful storage
+from an arbitrary HTTP 200 response. The envelope may also carry an optional
+`heartbeat` object (`{deviceId, agentVersion, ts}`) — liveness metadata, not
+an event: it is never counted in `accepted` or `invalid`, and a zero-event
+batch with a heartbeat is a valid no-op. See
+[the event contract](#the-event-contract) for the complete schema and
+delivery requirements.
+
+---
 
 ## HTTP API
 
-The read APIs below are guarded by the **admin token** — send
-`authorization: Bearer <SAM_ADMIN_TOKEN>`; the ingest token lives in every
-employee's browser and must not be able to read the dashboard. Reads fail
-closed: with no `SAM_ADMIN_TOKEN` configured they answer 403.
+The read APIs are guarded by the **admin token** — the ingest token lives in
+every employee's browser and must not be able to read the dashboard. Reads
+fail closed: with no `SAM_ADMIN_TOKEN` configured they answer 403.
+
+### Ingestion and health
+
+| Method & path   | Purpose                                                              |
+| --------------- | -------------------------------------------------------------------- |
+| `OPTIONS /events` | CORS preflight, answered without auth: 204, `Access-Control-Allow-Origin: *`, allowed headers `authorization, content-type`. |
+| `POST /events`    | Event ingestion. Bearer auth when `SAM_TOKEN` is set. Bodies over 1 MB are rejected with 413. Rate limited to `SAM_RATE_EVENTS` events per key per minute (fixed window, in memory) — a batch that would cross it gets 429 + `Retry-After` and nothing is stored or consumed; the key is the presented token, so a device still on the previous token during rotation has its own bucket. |
+| `POST /enroll`    | Optional device enrollment: enrollment token in the `Authorization` header, body `{schemaVersion, platform, deviceId, agentVersion}`. Answers `{schemaVersion:1, credential}` (shown once) or 401/403. The credential then works as the `POST /events` bearer in place of the shared token. |
+| `GET /health`     | `{"ok":true}`.                                                       |
+
+### Administration
+
+All administration endpoints require the admin bearer token.
+
+| Method & path                          | Purpose                     |
+| -------------------------------------- | --------------------------- |
+| `GET / POST /api/enrollment-tokens`     | List or create enrollment invitations. `POST {note, ttlDays}` returns the plaintext token **once**. |
+| `POST /api/enrollment-tokens/:id/revoke` | Revoke an invitation.      |
+| `GET /api/devices`                      | Device inventory: id, platform, agent version, enrolled / last seen / revoked / re-enrolled. Never credential material. |
+| `POST /api/devices/:id/revoke`          | Revoke a device credential — it stops authenticating immediately. The device's row is kept so fleet history is not silently rewritten. |
+| `POST /api/devices/:id/allow-reenrollment` | Permit one re-enrollment of a revoked device. |
+| `GET /api/heartbeats`                   | Last liveness ping per device: `{deviceId, agentVersion, firstSeenAt, lastSeenAt}`. |
+| `GET / POST /api/decisions`             | List or create governance decisions over exception requests. `GET` lists with the *effective* status (an expired approval reports `reviewing`; `storedStatus` keeps `approved`). `POST {subject:{kind,key}, status, owner, reviewDue, reason, policyRef, decidedBy}` — `reviewDue` is required on `approved`. |
+| `GET / POST /api/decisions/:id`         | Read or update one decision. |
+
+### Reporting and analytics
+
+| Method & path      | Purpose                                            |
+| ------------------ | -------------------------------------------------- |
+| `GET /api/stats?days=30` | Aggregated activity over the window (1–365 days): totals, fixed `last24h`/`last7d` windows, `byDay`, `bySite`, `byClass`, and ingest rejection counters. |
+| `GET /api/events?limit=50&action=blocked` | Newest-first event search; `limit` capped at 500; filters `action`, `type`, `flagged=1` (blocked or exception-request) combine. Returns a bare JSON array. |
+| `GET /api/events.csv`  | CSV export of the last 10,000 events (newest first; `classes` JSON in one cell; `submission_id` groups a submission's events). |
+| `GET /api/ocsf?days=30` | OCSF 1.6.0-style findings export, capped at 1,000, newest first. |
+| `GET /`, `/index.html`, `/app.js`, `/style.css` | The dashboard. Anything else under `/` is 404. |
+
+### Incremental retrieval
 
 Export endpoints support incremental pulls in two forms:
 
 - **`?cursor=<opaque>` (recommended)** — a keyset cursor over
-  `(received_at, event_id)`, the same pair every page is ordered and
-  filtered by. A full batch can share one arrival instant, so a
-  timestamp-only cursor can skip same-batch rows; the event id breaks the
-  tie. Start a walk with `?limit=n&walk=1` (any cursor implies it); a full
-  page **of a walk** answers with an `x-next-cursor` header — the default
-  newest-first view never sends it, because the cursor orders by arrival
-  and following it there would skip or repeat events. The walk is done
-  when it doesn't. Cursor pages are ordered by arrival (oldest first).
+  `(received_at, event_id)`, the pair every page is ordered and filtered by.
+  A full batch can share one arrival instant, so a timestamp-only cursor
+  could skip same-batch rows; the event id breaks the tie. Start a walk with
+  `?limit=n&walk=1` (any cursor implies it); a full page **of a walk** answers
+  with an `x-next-cursor` header, and the walk is done when it doesn't.
+  Cursor pages are ordered by arrival (oldest first).
 - **`?received_after=<ISO instant>`** — deprecated timestamp filter,
   approximate under paging; fine for simple one-shot pulls.
 
-| Method & path | Description |
-| --- | --- |
-| `OPTIONS /events` | CORS preflight, answered without auth (agents run in browsers without host permissions for the collector): 204 with `Access-Control-Allow-Origin: *` and allowed headers `authorization, content-type`. |
-| `POST /events` | Ingest. Body: `{"schemaVersion":1,"events":[…]}` — a single bare event object is also tolerated. Requires `authorization: Bearer <token>` when `SAM_TOKEN` is set. Responds `{"accepted":n,"duplicates":n,"invalid":n,"storageFailed":n,"errors":[…]}`; `errors` is capped at 20 entries of `{eventId, error, kind}` — `kind` is `schema` (permanent rejection, counted in `invalid`) or `storage` (retryable, counted in `storageFailed`). Bodies over 1 MB are rejected with 413. Rate limited to 20,000 events per key per minute by default (`SAM_RATE_EVENTS` to change; fixed window, in memory) — a batch that would cross it gets 429 + `Retry-After` seconds and nothing is stored or consumed; the key is the presented token, so a device still on the previous token during rotation has its own bucket. |
-| `POST /enroll` | Optional device enrollment: `authorization: Bearer <enrollment token>`, body `{schemaVersion, platform, deviceId, agentVersion}`. Answers `{schemaVersion:1, credential}` (shown once) or 401/403. The returned credential works as the `POST /events` bearer in place of the shared token. Only hashes are stored. |
-| `GET/POST /api/enrollment-tokens` | Admin. `GET` lists invitations (id, note, dates — never token material); `POST {note, ttlDays}` mints one and returns the plaintext **once**: `{id, token, note, createdAt, expiresAt}`. |
-| `POST /api/enrollment-tokens/:id/revoke` | Admin. A revoked invitation can no longer enroll. |
-| `GET /api/devices` | Admin. The fleet: device id, platform, agent version, enrolled / last seen / revoked / re-enrolled. Never credential material. |
-| `POST /api/devices/:id/revoke` | Admin. That device's credential stops authenticating immediately. |
-| `POST /api/devices/:id/allow-reenrollment` | Admin. Lifts the refusal for one re-enrollment of a revoked device (the device still needs a changed enrollment token before its agent retries). |
-| `GET /api/heartbeats` | Admin. The last liveness ping per device id: `{deviceId, agentVersion, firstSeenAt, lastSeenAt}`. Fed by the optional `heartbeat` envelope field (below). |
-| `GET/POST /api/decisions` | Admin governance decisions over exception requests. `GET` lists with the *effective* status (an expired approval reports `reviewing`, `storedStatus` keeps `approved`); `?status=` filters it. `POST` creates: `{subject:{kind,key}, status, owner, reviewDue, reason, policyRef, decidedBy}`. `reviewDue` is required on `approved`. |
-| `GET/POST /api/decisions/:id` | Admin. Read one (effective status) or update it with the same fields; the stored record is never rewritten by expiry. |
-| `GET /api/stats?days=30` | Aggregates over the `days` window (1–365): `totals {events, blocked, devices}`, plus fixed `last24h` / `last7d` convenience windows, `byDay [{day, events, blocked}]`, `bySite [{site, events, blocked, topClass}]`, `byClass [{klass, events, strong}]`, and `ingest` rejection counters. |
-| `GET /api/events?limit=50&action=blocked&type=exception-request&flagged=1` | Newest-first events, `limit` capped at 500. Filters combine; `flagged=1` means *blocked or exception-request*. Returns a bare JSON array. |
-| `GET /api/events.csv` | CSV of the last 10,000 events (header row; `classes` JSON in one cell). Newest first. Cursor: `received_after`. Every event carries `submission_id` (upload/drop only), so a submission's two events group in the export. |
-| `GET /api/ocsf?days=30` | Array of OCSF v1.1-style findings (below), capped at 1,000, newest first. |
-| `GET /`, `/index.html`, `/app.js`, `/style.css` | The dashboard. Anything else under `/` is 404. |
-| `GET /health` | `{"ok":true}`. |
+---
 
-The envelope may also carry an optional `heartbeat` object
-(`{deviceId, agentVersion, ts}`) next to `events`. It is liveness metadata,
-not an event: it is never validated as one, never counted in `accepted` or
-`invalid`, and a malformed one is ignored rather than rejecting the batch. A
-zero-event batch with a heartbeat is a valid no-op for any v1 collector; one
-that does not know the field simply drops it. `GET /api/heartbeats` lists the
-last ping per device.
+## The event contract
 
-Event fields accepted (unknown fields are dropped): `eventId`, `ts` (invalid or
-missing is coerced to server time), `site`, `app`, `type`
-(`paste|drop|upload|visit|exception-request`), `action`
-(`allowed|audited|warned|blocked`), `classes` (class → count), `totalIdentifiers`,
-`strongIdentifiers`, `strongClasses` (optional per-class split of the strong
-count; sum must equal `strongIdentifiers` when both are present), `bytes`,
-`scannedBytes`, `unscannedFiles`, `submissionId` (upload/drop only:
-identifies the submission across the at-most-two events it reports; group
-by `deviceId` + `submissionId`), `relatedEventId`,
-`deviceId`, `agentVersion`, `subject {user, email}`.
+The ingestion contract is deliberately separated from the reference
+implementation. The contract defines:
 
-## The contract (`spec/`)
+- Event envelope structure and schema versioning.
+- Accepted event types (`paste`, `drop`, `upload`, `visit`,
+  `exception-request`) and actions (`allowed`, `audited`, `warned`,
+  `blocked`).
+- Validation rules — unknown fields are discarded, invalid or missing `ts`
+  is coerced to server time.
+- Deduplication semantics, delivery acknowledgements, retry and failure
+  behaviour, CORS requirements.
 
-`POST /events` and `GET /health` are a **shared, versioned contract** —
-`spec/openapi.yaml` and `spec/event-envelope.schema.json` — not just this
-service's API. The Rust production collector in the SafeRouter stack and
-any future port implement the same surface; a contract change is a PR to
-`spec/` first, implementations follow.
+The normative contract is maintained under [`spec/`](spec/README.md)
+(`spec/openapi.yaml`, `spec/event-envelope.schema.json`).
 
-`spec/conformance/run.mjs` is a black-box suite (15 checks open mode,
-19 with a token) that certifies any implementation over plain HTTP:
+### Why a shared contract?
+
+The Node.js collector is a reference implementation, not the only possible
+implementation. Other collectors can be built in Rust, Go, Python or another
+language as long as they implement the same contract. This allows monitoring
+agents to remain independent of the storage engine, programming language and
+deployment architecture of the receiving system.
+
+**Spec-first development:** changes to the shared event contract should be
+proposed in `spec/` before updating individual implementations.
+
+### Conformance testing
+
+The repository includes a black-box conformance suite that verifies
+observable HTTP behaviour without relying on implementation internals, so it
+certifies any implementation — the Node reference, the Rust stack collector,
+future ports — against the same goldens.
 
 ```sh
-SAM_DB=/tmp/c.db SAM_PORT=8791 node server.js &
+# authenticated mode
+SAM_TOKEN=secret node server.js
+BASE_URL=http://localhost:8787 CONFORMANCE_TOKEN=secret node spec/conformance/run.mjs
+
+# open mode (server started with SAM_ALLOW_UNAUTHENTICATED_INGEST=true)
+SAM_ALLOW_UNAUTHENTICATED_INGEST=true SAM_DB=/tmp/c.db SAM_PORT=8791 node server.js &
 BASE_URL=http://localhost:8791 node spec/conformance/run.mjs
 ```
 
-See `spec/README.md` for what is normative versus reference-only, and
-the versioning rules.
+Both modes should be tested. See [`spec/README.md`](spec/README.md) for what
+is normative versus reference-only, and the versioning rules.
 
-## OCSF mapping notes
+---
 
-`GET /api/ocsf` maps each event to a best-effort **OCSF "Data Security
-Finding"** (class_uid `2006`, category_uid `2` Findings); see
-[schema.ocsf.io](https://schema.ocsf.io/classes/data_security_finding),
-verified against OCSF 1.6.0 and the live schema. Earlier versions mapped to
-class `2017` "Data Loss Prevention" with `activity_id: 2` ("Report") — the
-wrong class, which SIEMs would not parse. Fixed choices, all documented in
-`ocsf.js`:
+## OCSF mapping
 
-- `activity_id: 1` ("Create") always — each stored event becomes one new,
-  immutable finding: the extension reports enforcement decisions, it does
-  not update or close findings.
-- `severity_id` comes from the action: allowed→1 Informational, audited→2 Low,
-  warned→3 Medium, blocked→4 High. Volume is *not* factored in; it lives in
+`GET /api/ocsf` maps each event to an OCSF **Data Security Finding** against
+the pinned 1.6.0 schema. Important mapping choices:
+
+- Each stored event becomes one new, immutable finding (`activity_id: 1`,
+  "Create") — the agent reports enforcement decisions, it does not update or
+  close findings.
+- Event actions determine severity: allowed → Informational, audited → Low,
+  warned → Medium, blocked → High. Volume is not factored in; it lives in
   `attrs` for the SIEM to threshold on.
-- `time` is epoch milliseconds; `finding_info.uid` and `metadata.uid` carry
-  the event id (dedupe-safe); `metadata.product` identifies the extension
-  version; `metadata.version` is the OCSF schema version targeted (1.6.0).
-- The site goes into `resources[0].name` — OCSF has no first-class
-  "third-party web app" resource, and endpoint objects would misstate a
-  browser paste as a network flow.
-- A known device id goes into `device` with `type_id: 99` ("Other") and
-  `type: "browser"` — the pinned v1.6.0 dictionary enumerates only
-  Unknown/Other for `type_id`, and the specific value rides the `type`
-  string. A user context goes into `actor.user` (the class's schema-correct
-  place for the person implicated — there is no top-level `user`
-  attribute on this class).
-- `attrs` is a **non-standard** extension object carrying `event_type`,
-  per-class `classes`, and byte counts. OCSF purists would use `unmapped` or a
-  proper extension schema; `attrs` keeps the counts flat and queryable.
-- Every emitted finding is validated in CI against the **pinned OCSF
-  1.6.0 schema** committed under `spec/ocsf/` (class chain, dictionary,
-  categories, referenced objects — provenance and re-pinning in
-  `spec/ocsf/README.md`). Required attributes, enum values, string
-  siblings, the `type_uid` composition, object sub-structure, and the
-  non-standard surface (exactly one: `attrs`) are all checked.
+- The event ID is used for deduplication (`finding_info.uid`).
+- Site information is mapped into the resource representation
+  (`resources[0].name`).
+- Device and user information are mapped where available (`device`,
+  `actor.user`).
+- Event type, identifier classes and byte counts are carried in a
+  **non-standard `attrs` extension object**.
 
-Caveat: this is a pragmatic export for SIEM eyeballing, not a certified OCSF
-producer. If you need strict conformance, transform `attrs` → `unmapped` on
-your side.
+Every emitted finding is validated in CI against the pinned OCSF schema
+committed under `spec/ocsf/` (provenance and re-pinning in
+`spec/ocsf/README.md`).
 
-## Dashboard
+**Compatibility note:** `attrs` is a pragmatic extension rather than a
+standard OCSF attribute. Organisations requiring strict schema-only output
+should transform it into `unmapped` or a properly defined extension on their
+integration side.
 
-Shows totals for 24h/7d, blocked counts, distinct devices, a by-site table
-(events, blocked, most-seen class), a by-class table, and the 50 most recent
-blocked/exception events **with their subject and relatedEventId**, so an
-exception request can be triaged against the event it contests. The page
-prompts for the admin token and keeps it in sessionStorage. Refreshes every
-30 seconds; day windows are UTC.
+---
 
-The fleet (`/api/devices`) and governance decisions (`/api/decisions`) are
-API-only in this version: manage them with the documented endpoints until
-the dashboard grows panels for them.
+## Configuration
+
+The collector is configured using environment variables.
+
+| Variable                            | Default    | Description |
+| ----------------------------------- | ---------- | ----------- |
+| `SAM_TOKEN`                         | _(unset)_  | Ingest bearer token. Required unless explicit development opt-in is enabled — without it the server refuses to start. |
+| `SAM_ALLOW_UNAUTHENTICATED_INGEST`  | `false`    | Development-only escape hatch: permits starting without `SAM_TOKEN`, with a loud startup warning. Any client that can reach the port can then submit events — never on an exposed deployment. |
+| `SAM_TOKEN_PREVIOUS`                | _(unset)_  | Previous ingest token during rotation. |
+| `SAM_ADMIN_TOKEN`                   | _(unset)_  | Separate read and administration token. Unset ⇒ reads fail closed with 403 — never open. |
+| `SAM_HOST`                          | `127.0.0.1`| Listening address. The Docker image sets `0.0.0.0`; on a bare host prefer the loopback default and front it with a proxy. |
+| `SAM_PORT`                          | `8787`     | Listening port. |
+| `SAM_DB`                            | `./collector.db` | SQLite database path (`:memory:` for ephemeral). |
+| `SAM_SLACK_WEBHOOK`                 | _(unset)_  | Slack notifications for blocked events. |
+| `SAM_TEAMS_WEBHOOK`                 | _(unset)_  | Microsoft Teams notifications for blocked events. |
+| `SAM_MAX_DAYS`                      | `180`      | Event retention period in days; older events are pruned on startup and every 6 hours. `0` disables pruning. |
+| `SAM_RATE_EVENTS`                   | `20000`    | Maximum events per authentication key per minute. The ingest token is shared by every browser, so the default covers a whole fleet's post-outage backlog drain; lower it on constrained deployments. |
+
+### Authentication defaults
+
+The collector fails closed:
+
+- Without `SAM_TOKEN`, startup is refused.
+- Without `SAM_ADMIN_TOKEN`, read APIs return 403.
+- Unauthenticated ingest requires the explicit development-only setting.
+
+Do not use unauthenticated ingestion on an exposed deployment.
+
+### Token rotation
+
+The collector supports overlapping ingest tokens:
+
+1. Set the new value in `SAM_TOKEN`.
+2. Set the previous value in `SAM_TOKEN_PREVIOUS`.
+3. Redeploy the collector.
+4. Update reporting agents.
+5. Remove `SAM_TOKEN_PREVIOUS` after migration.
+
+This allows agents to migrate without immediately interrupting event
+delivery: an agent that receives a 401 pauses with its queue kept and resumes
+when it picks up the new token — but without `SAM_TOKEN_PREVIOUS`, rotation
+pauses every not-yet-updated device until it is updated.
+
+---
+
+## Security
+
+The collector is intended for deployment within infrastructure controlled by
+the organisation.
+
+Important security properties:
+
+- Separate ingest and administrative credentials.
+- Ingest authentication fails closed.
+- Read APIs require administrative authentication.
+- Unknown event fields are discarded.
+- Event IDs are deduplicated.
+- Enrollment tokens and device credentials are stored as hashes (sha-256);
+  the plaintext is shown once, and only the admin token can mint or revoke
+  invitations and devices.
+- Device credentials can be revoked individually and immediately.
+- Retention limits reduce historical data exposure.
+- Database access remains under the host operator's control.
+
+### Metadata-only collection
+
+The collector is designed to store metadata rather than submitted content.
+It accepts fields such as AI application and site, submission type,
+enforcement action, identifier class counts, device identifier,
+administrator-assigned subject information, and submission size and scan
+metadata.
+
+Prompt text, document contents, extracted OCR text and detected identifier
+values are **not part of the event contract**. The implementation validates
+known fields rather than storing arbitrary submitted properties: the event
+schema has no field for prompt or file content, and the collector would
+reject one that appeared.
+
+### Deployment recommendations
+
+- Use HTTPS for network deployments.
+- Keep the collector inside a VPN or trusted network where possible.
+- Never expose the admin token to browser agents; use distinct ingest and
+  admin tokens.
+- Enable device enrollment for larger fleets.
+- Restrict database filesystem permissions.
+- Configure backups and retention.
+- Protect the host and reverse proxy; bind deliberately (the default is
+  `127.0.0.1`).
+
+See [`SECURITY.md`](SECURITY.md) for vulnerability reporting.
+
+---
 
 ## Honest limitations
 
-- **Single process, single SQLite file.** Fine for tens of browsers batching
-  every few minutes. If you outgrow that, the answer is a real queue and a
-  warehouse — not sharding this.
-- **Backups must use SQLite's backup mechanism, not a file copy.** The
-  database runs in WAL mode, so `cp collector.db backup.db` can miss
-  whatever is still in `collector.db-wal`. Use
-  `sqlite3 collector.db ".backup 'backup.db'"` (or `VACUUM INTO`) for a
-  consistent snapshot.
-- **One shared bearer token remains the default path.** Device enrollment is
-  opt-in: without an enrollment token in policy, every reporter shares the
-  ingest token and events are forgeable by anyone holding it. With
-  enrollment, each browser profile gets its own revocable credential, but a
-  shared token configured alongside still works (the migration path), and
-  there is no per-user identity: admin actions are authenticated by the admin
-  token only, so a decision's `decidedBy` is a caller-supplied display name,
-  not a verified identity. Treat this data as **awareness telemetry, not
-  evidence-grade audit** until a portal with real accounts sits in front.
-- **No TLS.** Put a reverse proxy (Caddy/nginx) in front; the extension can
-  only send tokens it trusts to an `https://` endpoint in practice.
-- **The `strong` column is approximate for old events.** Since 1c-2 events
-  may carry `strongClasses`, the per-class split, which `byClass.strong`
-  sums exactly. Events without the split keep the event-level total out of
-  class rows unless the event has exactly one class (where the attribution
-  is unambiguous); a multi-class legacy event's strong total stays at the
-  event level rather than being counted into every class row.
-- Webhook alerts are fire-and-forget with no retries; the next blocked batch
-  re-notifies anyway, and retry storms are worse than a missed duplicate.
+This project deliberately targets lightweight, self-hosted deployments. It is
+not intended to replace a full SIEM, enterprise event warehouse or
+distributed ingestion platform. Current limitations include:
 
-## Threat model
+- **Single-process architecture.** The reference collector runs as a single
+  process with one SQLite database — suitable for small deployments and
+  modest event volumes (tens of browsers batching every few minutes), not a
+  large distributed fleet. If you outgrow it, the answer is a real queue and
+  a warehouse, not sharding this.
+- **SQLite storage.** Simple to operate, but not a substitute for a
+  horizontally scalable event store.
+- **No built-in multi-user identity system.** Administration uses a shared
+  admin token. The `decidedBy` field in governance decisions is a
+  caller-supplied display name, not a verified authenticated identity.
+- **Awareness telemetry, not evidence-grade audit.** Device enrollment
+  improves credential isolation, but without it events are forgeable by
+  anyone holding the shared token, and there is no authenticated individual
+  administrator identity or complete tamper-evident audit trail. Treat the
+  data accordingly until a portal with real accounts sits in front.
+- **No native TLS termination.** Use Caddy or another reverse proxy for
+  HTTPS.
+- **Webhook delivery is best-effort.** Slack and Teams notifications are
+  fire-and-forget with no independent retry queues; the next blocked batch
+  re-notifies anyway, since retry storms are worse than a missed duplicate.
+- **OCSF export is pragmatic.** It uses a non-standard `attrs` extension and
+  should not be treated as certified OCSF producer conformance.
+- **Backup discipline matters.** The database runs in WAL mode, so a simple
+  filesystem copy is not guaranteed to capture all committed data. Use the
+  supplied backup script or SQLite's backup facilities (below).
+- **The per-class strong count is approximate for old events.** Events
+  without the optional per-class split keep their event-level strong total
+  out of class rows unless the event has exactly one class; a multi-class
+  legacy event's strong total stays at the event level rather than being
+  counted into every class row.
 
-This service **holds metadata only — no content, by construction**: the event
-schema carries counts and hostnames, and the collector enforces that by
-whitelisting fields. Still, metadata is sensitive (it reveals *who is pasting
-what where*), so:
+These limitations are intentional trade-offs for a small, auditable reference
+implementation.
 
-- deploy it **inside the perimeter** — a VLAN or VPN, not the public internet;
-- terminate **TLS in front** of it and keep the bearer token secret;
-- **ingest fails closed**: without `SAM_TOKEN` the server refuses to start;
-  open ingest exists only behind the explicit
-  `SAM_ALLOW_UNAUTHENTICATED_INGEST=true` development opt-in;
-- **rotate the ingest token** without dropping events: set `SAM_TOKEN` to
-  the new value and `SAM_TOKEN_PREVIOUS` to the old one, redeploy the new
-  token to devices, then remove `SAM_TOKEN_PREVIOUS`. (The agent pauses on
-  401s — the queue is kept and delivery resumes when a device picks up the
-  new token; without `SAM_TOKEN_PREVIOUS`, rotation pauses every
-  not-yet-updated device until it does);
-- reads are guarded by a **separate admin token** (`SAM_ADMIN_TOKEN`) and
-  fail closed when it is unset; the ingest token must never grant reads;
-- **enrollment secrets are stored hashed** (sha-256), the plaintext is shown
-  once, and only the admin token can mint or revoke invitations and devices.
-  A revoked device's credential stops authenticating immediately; the
-  device's row is kept so the fleet history is not silently rewritten;
-- bind deliberately: the default is `127.0.0.1`; `SAM_HOST=0.0.0.0` (or the
-  Docker image) exposes the port to the network by intent;
-- retention (`SAM_MAX_DAYS`, default 180 days) bounds how much history a
-  compromise of the host exposes.
+---
 
 ## Deployment
 
-Single container by hand:
+### Docker
 
 ```sh
 docker build -t shadow-ai-collector .
-docker run -p 8787:8787 -v collector-data:/data \
+
+docker run -p 8787:8787 \
+  -v collector-data:/data \
   -e SAM_TOKEN=change-me \
   -e SAM_ADMIN_TOKEN=admin-change-me \
   shadow-ai-collector
 ```
 
-Set **both** tokens, as in the quickstart above: without `-e SAM_TOKEN=…`
-the container exits immediately with
-`refusing to start: no ingest token configured` (the fail-closed default,
-not a bug), and without `-e SAM_ADMIN_TOKEN=…` the dashboard and every
-read API answer `403` — ingest works but nothing can be viewed. For
-throwaway local testing only, add `-e SAM_ALLOW_UNAUTHENTICATED_INGEST=true`
-to run without a `SAM_TOKEN`.
+Set **both** tokens: without `SAM_TOKEN` the container exits immediately with
+`refusing to start: no ingest token configured` (the fail-closed default, not
+a bug), and without `SAM_ADMIN_TOKEN` the dashboard and every read API answer
+403 — ingest works but nothing can be viewed.
 
-For a small team, `deploy/` wraps this in a one-command stack — Compose,
-Caddy for automatic HTTPS, a named volume and a WAL-safe backup cron.
-Follow the detailed **[QUICKSTART.md](QUICKSTART.md)**.
+### Docker Compose
+
+For a small-team deployment, use the complete stack in `deploy/`.
+[QUICKSTART.md](QUICKSTART.md) covers automatic HTTPS, Caddy configuration,
+persistent storage, WAL-safe backups, token rotation, retention management,
+upgrades and troubleshooting.
+
+### Backups
+
+SQLite WAL mode requires a consistent snapshot. Do not rely on:
+
+```sh
+cp collector.db backup.db
+```
+
+Use:
+
+```sh
+sqlite3 collector.db ".backup 'backup.db'"
+```
+
+or the supplied deployment backup script:
+
+```sh
+cd deploy
+./backup.sh
+```
+
+Schedule backups and maintain an off-host copy.
+
+---
 
 ## Development
 
 ```sh
-node --test              # built-in test runner, in-memory store, <5s
-npm run test:conformance # black-box contract suite, against a running instance
+node --test               # built-in test runner, in-memory store
+npm run test:conformance  # black-box contract suite, against a running instance
+npm run test:spec         # validate the specification files
 ```
+
+The project uses Node.js built-in functionality wherever possible to keep the
+runtime small and auditable.
+
+---
+
+## Contributing
+
+Contributions are welcome. Useful areas include:
+
+- Additional collector implementations.
+- Event schema and conformance improvements.
+- SIEM and security-platform integrations.
+- Dashboard improvements (device inventory and governance decisions are
+  currently API-only).
+- Operational tooling, deployment and backup improvements.
+- Security reviews and testing.
+
+Changes to the shared event contract should be proposed in `spec/` first.
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for contribution guidelines.
+
+---
+
+## Project structure
+
+```text
+shadow-ai-collector/
+├── server.js        HTTP routes: ingest, enrollment, admin API, dashboard serving
+├── store.js         SQLite storage (node:sqlite): WAL, retention, aggregation
+├── validate.js      event-envelope validation and field whitelist
+├── ocsf.js          OCSF 1.6.0 Data Security Finding mapping
+├── alerts.js        Slack / Teams webhook notifications
+├── ratelimit.js     fixed-window ingest rate limiter
+├── public/          the dashboard (no framework, no CDN)
+├── deploy/          Docker Compose stack: Caddyfile, backup.sh, .env.example
+├── spec/            normative contract: openapi.yaml, event-envelope.schema.json,
+│                    conformance/ suite, pinned OCSF schemas in ocsf/
+├── test/            node --test unit tests
+├── Dockerfile
+├── QUICKSTART.md    small-team deployment walkthrough
+├── SECURITY.md
+├── CONTRIBUTING.md
+├── LICENSE
+└── README.md
+```
+
+---
+
+## License
+
+Apache License 2.0. See [`LICENSE`](LICENSE).
+
+---
+
+## Maintained by SafeRouter
+
+Shadow AI Collector is an independent open-source project maintained by
+[SafeRouter](https://saferouter.in). It can be deployed and integrated
+independently of SafeRouter's commercial products. The project aims to
+provide reusable infrastructure for open-source AI monitoring, security and
+governance tools.
