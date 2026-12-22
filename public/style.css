@@ -116,4 +116,10 @@ td.blocked { color: var(--blocked); font-weight: 600; }
 .pill.blocked { color: #fff; background: var(--blocked); border-color: var(--blocked); }
 .pill.warned { color: #fff; background: var(--warned); border-color: var(--warned); }
 
-footer { border-top: 1px solid var(--line); padding-top: 0.7rem; }
+footer { border-top: 1px solid var(--line); padding-top: 0.7rem; margin-top: 2rem; }
+footer .brand { margin-top: 1rem; color: var(--muted); font-size: 0.8rem; }
+footer .brand-name { color: var(--accent); font-weight: 700; font-size: 1.05rem; letter-spacing: 0.05em; margin-bottom: 0.35rem; }
+footer .brand-links { margin-top: 0.4rem; }
+footer .brand-links a { color: var(--accent); text-decoration: none; }
+footer .brand-links a:hover { text-decoration: underline; }
+footer .brand-links .sep { margin: 0 0.4rem; color: var(--line); }

@@ -909,7 +909,15 @@ test('serves the dashboard, health, and 404s anything else', async () => {
     const home = await fetch(`${base}/`);
     assert.equal(home.status, 200);
     assert.match(home.headers.get('content-type') || '', /text\/html/);
-    assert.match(await home.text(), /Shadow AI Monitor/);
+    const html = await home.text();
+    assert.match(html, /Shadow AI Monitor/);
+    // The SafeRouter branding sits next to the diagnostics, not instead of
+    // them: app.js writes its counters into #footer, so the brand block is a
+    // sibling that textContent cannot wipe.
+    assert.match(html, /SafeRouter/);
+    assert.match(html, /saferouter\.in/);
+    assert.match(html, /shadow-ai-collector/);
+    assert.match(html, /id="footer"/);
 
     const js = await fetch(`${base}/app.js`);
     assert.match(js.headers.get('content-type') || '', /text\/javascript/);
