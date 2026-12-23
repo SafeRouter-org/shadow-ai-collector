@@ -8,6 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createServer } from '../server.js';
 import { RATE_EVENTS, RATE_WINDOW_MS, createRateLimiter, rateKey } from '../ratelimit.js';
@@ -417,7 +418,11 @@ test('aggregates stats correctly for a crafted mix', async () => {
 
     const stats = await (await get(base, `/api/stats?days=7`)).json();
     assert.deepEqual(stats.totals, { events: 6, blocked: 2, devices: 5 });
-    assert.deepEqual(stats.last24h, { events: 4, blocked: 1 }, '48h-old events stay out of the 24h window');
+    // NEW-18: windows measure received_at — every event here arrived now,
+    // so the 48h-old *ts* rows are inside last24h too (their age shows in
+    // byDay, which buckets by the reporter's ts). The arrival-clock
+    // boundary itself is pinned by the NEW-18 test below.
+    assert.deepEqual(stats.last24h, { events: 6, blocked: 2 });
     assert.deepEqual(stats.last7d, { events: 6, blocked: 2, devices: 5 });
 
     assert.deepEqual(stats.byDay, [
@@ -1058,14 +1063,16 @@ test('received_after returns only events that arrived after it', async () => {
     assert.equal(csv.trimEnd().split('\r\n').length - 1, 1, 'one data row');
     const ocsf = await get(base, '/api/ocsf?received_after=2000-01-01T00:00:00Z').then((r) => r.json());
     assert.equal(ocsf.length, 1);
-    // The days window (on the reporter ts) still applies on top of the
-    // cursor: a 5-day-old event is inside days=30 but not days=1.
+    // The days window applies on top of the cursor and measures
+    // received_at (NEW-18, in lockstep with the Rust collector): both
+    // events arrived now, so the 5-day-old *ts* is inside days=1 too.
+    // The arrival-clock boundary itself is pinned by the NEW-18 test.
     const oldTs = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000).toISOString();
     await post(base, '/events', envelope([makeEvent({ eventId: 'old-1', ts: oldTs })]));
     const wide = await get(base, '/api/ocsf?received_after=2000-01-01T00:00:00Z&days=30').then((r) => r.json());
     assert.equal(wide.length, 2);
     const narrow = await get(base, '/api/ocsf?received_after=2000-01-01T00:00:00Z&days=1').then((r) => r.json());
-    assert.equal(narrow.length, 1, 'days window excludes the 30-day-old event');
+    assert.equal(narrow.length, 2, 'days windows measure the arrival clock, not the reporter ts');
   } finally {
     await stop(server);
   }
@@ -1704,5 +1711,62 @@ test('a malformed heartbeat never rejects the batch, and a bare empty batch is a
     assert.equal((await empty.json()).accepted, 0);
   } finally {
     await stop(server);
+  }
+});
+
+// NEW-18 (fixed in lockstep with the Rust collector's summarize): summary
+// windows measure received_at — the collector's arrival clock, the same
+// one retention sweeps — never the reporter-supplied ts. A device with a
+// stale clock keeps reporting events that retention (correctly) keeps but
+// that ts windows would hide from every dashboard; the inverse row shows
+// the summary agreeing with retention about what is too old.
+test('summary windows measure received_at, not the reporter clock (NEW-18)', async () => {
+  const path = `${process.env.TMPDIR || '/tmp'}/sr-new18-${randomUUID()}.db`;
+  const { server, base } = await start({ dbPath: path });
+  try {
+    const DAY = 24 * 60 * 60 * 1000;
+    const now = Date.now();
+    // Stale reporter clock: the event claims to be 40 days old but arrives
+    // now. received_at is collector-set, never from the payload.
+    const stale = makeEvent({
+      eventId: randomUUID(),
+      site: 'stale-clock.test',
+      ts: new Date(now - 40 * DAY).toISOString(),
+    });
+    // The inverse: a fresh ts, but the row arrived 40 days ago (rewritten
+    // directly below — the store stamps arrival itself, so the test needs
+    // a direct write to make arrival older than the window).
+    const ancient = makeEvent({ eventId: randomUUID(), site: 'ancient-arrival.test' });
+    const res = await post(base, '/events', envelope([stale, ancient]));
+    assert.equal(res.status, 200);
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path);
+    db.prepare('UPDATE events SET received_at = ? WHERE event_id = ?')
+      .run(new Date(now - 40 * DAY).toISOString(), ancient.eventId);
+    db.close();
+
+    const stats = await (await get(base, '/api/stats?days=1')).json();
+    assert.equal(stats.totals.events, 1, 'the stale-clock event counts — it arrived inside the window');
+    assert.equal(stats.bySite.find((s) => s.site === 'stale-clock.test')?.events, 1);
+    assert.equal(
+      stats.bySite.find((s) => s.site === 'ancient-arrival.test'),
+      undefined,
+      'an ancient arrival is outside every summary window, like retention'
+    );
+    // Display stays on the reporter clock (lockstep with the Rust
+    // collector's last_ts): the byDay bucket is the day the event claims
+    // to have happened, even when that day label sits outside the window.
+    assert.ok(
+      stats.byDay.some((d) => d.day === stale.ts.slice(0, 10) && d.events === 1),
+      'byDay buckets by the event\u2019s own ts'
+    );
+
+    // The OCSF feed applies the same collector clock to its days window.
+    const findings = await (await get(base, '/api/ocsf?days=1')).json();
+    assert.ok(Array.isArray(findings) && findings.length === 1, 'only the recent arrival is in the feed');
+    assert.equal(findings[0].finding_info.uid, stale.eventId);
+  } finally {
+    await stop(server);
+    for (const suffix of ['', '-wal', '-shm']) fs.rmSync(path + suffix, { force: true });
   }
 });

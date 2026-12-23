@@ -233,7 +233,7 @@ export function openStore(path) {
         `SELECT COUNT(*) AS events,
                 COALESCE(SUM(${BLOCKED_ENFORCED}), 0) AS blocked,
                 COUNT(DISTINCT device_id) AS devices
-         FROM events WHERE ts >= ?`
+         FROM events WHERE received_at >= ?`
       )
       .get(sinceIso);
   }
@@ -242,6 +242,16 @@ export function openStore(path) {
    * Aggregate stats for the dashboard. `days` bounds the byDay/bySite/byClass
    * windows; last24h/last7d are fixed convenience windows so the client needs
    * one request instead of three.
+   *
+   * Window membership is measured on received_at (collector-owned arrival
+   * time) — the same clock the retention sweep uses, so a summary can never
+   * disagree with what the store actually keeps: a device with a stale clock
+   * keeps reporting events whose ts falls outside every window while
+   * retention (correctly) keeps the rows, and a forward-skewed clock could
+   * otherwise show events retention is about to drop. Display fields stay
+   * on the reporter's ts: the byDay bucket is the day the event claims to
+   * have happened — the same rule as the Rust collector's summarize
+   * (NEW-18, fixed in lockstep).
    */
   function stats(days) {
     const now = Date.now();
@@ -251,7 +261,7 @@ export function openStore(path) {
         `SELECT substr(ts, 1, 10) AS day,
                 COUNT(*) AS events,
                 COALESCE(SUM(${BLOCKED_ENFORCED}), 0) AS blocked
-         FROM events WHERE ts >= ?
+         FROM events WHERE received_at >= ?
          GROUP BY day ORDER BY day`
       )
       .all(since);
@@ -260,7 +270,7 @@ export function openStore(path) {
         `SELECT site,
                 COUNT(*) AS events,
                 COALESCE(SUM(${BLOCKED_ENFORCED}), 0) AS blocked
-         FROM events WHERE ts >= ?
+         FROM events WHERE received_at >= ?
          GROUP BY site ORDER BY events DESC, site ASC`
       )
       .all(since);
@@ -270,7 +280,7 @@ export function openStore(path) {
       .prepare(
         `SELECT e.site AS site, j.key AS klass, SUM(j.value) AS n
          FROM events e, json_each(e.classes) j
-         WHERE e.ts >= ?
+         WHERE e.received_at >= ?
          GROUP BY site, klass`
       )
       .all(since);
@@ -293,14 +303,14 @@ export function openStore(path) {
       .prepare(
         `SELECT j.key AS klass, COALESCE(SUM(j.value), 0) AS n
          FROM events e, json_each(COALESCE(e.strong_classes, '{}')) j
-         WHERE e.ts >= ? GROUP BY klass`
+         WHERE e.received_at >= ? GROUP BY klass`
       )
       .all(since);
     const legacyStrong = db
       .prepare(
         `SELECT j.key AS klass, COALESCE(SUM(e.strong_identifiers), 0) AS n
          FROM events e, json_each(e.classes) j
-         WHERE e.ts >= ? AND e.strong_classes IS NULL AND e.strong_identifiers IS NOT NULL
+         WHERE e.received_at >= ? AND e.strong_classes IS NULL AND e.strong_identifiers IS NOT NULL
            AND (SELECT COUNT(*) FROM json_each(e.classes)) = 1
          GROUP BY klass`
       )
@@ -315,7 +325,7 @@ export function openStore(path) {
         `SELECT j.key AS klass,
                 COUNT(*) AS events
          FROM events e, json_each(e.classes) j
-         WHERE e.ts >= ?
+         WHERE e.received_at >= ?
          GROUP BY klass ORDER BY events DESC, klass ASC`
       )
       .all(since)

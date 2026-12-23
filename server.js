@@ -718,13 +718,16 @@ export function createServer(opts = {}) {
       const days = clampInt(url.searchParams.get('days'), 30, 1, 365);
       // listEvents orders newest-first (oldest-first under a cursor) and
       // caps (OCSF_CAP bounds the scan); the days window is then filtered
-      // in JS.
+      // in JS. The window is measured on receivedAt — the collector's
+      // arrival clock, the same rule as /api/stats and the retention sweep
+      // (NEW-18): a skewed reporter clock must not decide membership, or
+      // the feed disagrees with what the store actually keeps.
       const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
       const recent = store.listEvents({ limit: OCSF_CAP, receivedAfter, cursor: page, arrival });
       const extra = arrival && recent.length === OCSF_CAP // walk-only cursor (see /api/events)
         ? { 'x-next-cursor': encodeCursor(recent[recent.length - 1].receivedAt, recent[recent.length - 1].eventId) }
         : {};
-      return sendJson(res, 200, recent.filter((e) => e.ts >= since).map(toOcsf), extra);
+      return sendJson(res, 200, recent.filter((e) => e.receivedAt >= since).map(toOcsf), extra);
     }
     return sendJson(res, 404, { error: 'not found' });
   }

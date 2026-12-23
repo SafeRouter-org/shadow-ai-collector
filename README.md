@@ -336,10 +336,10 @@ All administration endpoints require the admin bearer token.
 
 | Method & path      | Purpose                                            |
 | ------------------ | -------------------------------------------------- |
-| `GET /api/stats?days=30` | Aggregated activity over the window (1–365 days): totals, fixed `last24h`/`last7d` windows, `byDay`, `bySite`, `byClass`, and ingest rejection counters. |
+| `GET /api/stats?days=30` | Aggregated activity over the window (1–365 days): totals, fixed `last24h`/`last7d` windows, `byDay`, `bySite`, `byClass`, and ingest rejection counters. Windows measure `received_at` (collector arrival — the same clock retention uses, so a skewed reporter clock cannot hide events the store keeps); `byDay` buckets by each event's own `ts`. |
 | `GET /api/events?limit=50&action=blocked` | Newest-first event search; `limit` capped at 500; filters `action`, `type`, `flagged=1` (blocked or exception-request) combine. Returns a bare JSON array. |
 | `GET /api/events.csv`  | CSV export of the last 10,000 events (newest first; `classes` JSON in one cell; `submission_id` groups a submission's events). |
-| `GET /api/ocsf?days=30` | OCSF 1.6.0-style findings export, capped at 1,000, newest first. |
+| `GET /api/ocsf?days=30` | OCSF 1.6.0-style findings export, capped at 1,000, newest first. The `days` window measures `received_at` (collector arrival), like `/api/stats`. |
 | `GET /`, `/index.html`, `/app.js`, `/style.css` | The dashboard. Anything else under `/` is 404. |
 
 ### Incremental retrieval
