@@ -1,5 +1,11 @@
 # Shadow AI Collector
 
+[![test](https://github.com/saferouter/shadow-ai-collector/actions/workflows/test.yml/badge.svg)](https://github.com/saferouter/shadow-ai-collector/actions/workflows/test.yml)
+[![License](https://img.shields.io/github/license/saferouter/shadow-ai-collector)](LICENSE)
+[![Version](https://img.shields.io/github/package-json/v/saferouter/shadow-ai-collector)](package.json)
+[![Node.js 22.13+](https://img.shields.io/badge/Node.js-22.13%2B-339933?logo=nodejs&logoColor=white)](package.json)
+[![Docker](https://img.shields.io/badge/Docker-ready-2496ED?logo=docker&logoColor=white)](Dockerfile)
+
 An open-source, self-hosted event collector for AI usage monitoring and
 governance. Maintained by [SafeRouter](https://saferouter.in).
 
