@@ -332,9 +332,13 @@ export function createServer(opts = {}) {
     // rejecting the batch. Metadata only: device id, version, arrival time.
     const heartbeat =
       parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed.heartbeat : null;
+    // A device credential can only heartbeat its own device. Shared-token
+    // reporters are not individually authenticated, so they retain the
+    // original behaviour.
     if (heartbeat && typeof heartbeat === 'object' &&
         typeof heartbeat.deviceId === 'string' &&
-        heartbeat.deviceId.length >= 1 && heartbeat.deviceId.length <= 128) {
+        heartbeat.deviceId.length >= 1 && heartbeat.deviceId.length <= 128 &&
+        (!device || heartbeat.deviceId === device.device_id)) {
       const at = now.toISOString();
       const hbVersion =
         typeof heartbeat.agentVersion === 'string' ? heartbeat.agentVersion.slice(0, 64) : null;

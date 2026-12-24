@@ -1714,6 +1714,48 @@ test('a malformed heartbeat never rejects the batch, and a bare empty batch is a
   }
 });
 
+test('an enrolled device credential cannot record a heartbeat for another device', async () => {
+  const { server, base } = await start({ token: SHARED, adminToken: 'adm' });
+  try {
+    const invite = await mintInvite(base);
+    const { credential } = await (await enroll(base, invite.token)).json();
+
+    // A heartbeat claiming another device is ignored, not recorded.
+    const spoof = await post(base, '/events', {
+      schemaVersion: 1,
+      events: [],
+      heartbeat: { deviceId: 'somebody-else', agentVersion: '9.9.9' },
+    }, bearer(credential));
+    assert.equal(spoof.status, 200);
+    assert.equal((await spoof.json()).invalid, 0, 'a rejected heartbeat is not an event');
+    assert.equal((await (await get(base, '/api/heartbeats')).json()).length, 0,
+      'the spoofed heartbeat is ignored');
+
+    // The device's own heartbeat is recorded normally.
+    const own = await post(base, '/events', {
+      schemaVersion: 1,
+      events: [],
+      heartbeat: { deviceId: 'profile-1', agentVersion: '0.6.1' },
+    }, bearer(credential));
+    assert.equal(own.status, 200);
+    const hbs = await (await get(base, '/api/heartbeats')).json();
+    assert.equal(hbs.length, 1);
+    assert.equal(hbs[0].deviceId, 'profile-1');
+
+    // Shared-token reporters are not individually authenticated; their
+    // heartbeat behaviour is unchanged.
+    const shared = await post(base, '/events', {
+      schemaVersion: 1,
+      events: [],
+      heartbeat: { deviceId: 'shared-device' },
+    }, bearer(SHARED));
+    assert.equal(shared.status, 200);
+    assert.equal((await (await get(base, '/api/heartbeats')).json()).length, 2);
+  } finally {
+    await stop(server);
+  }
+});
+
 // NEW-18 (fixed in lockstep with the Rust collector's summarize): summary
 // windows measure received_at — the collector's arrival clock, the same
 // one retention sweeps — never the reporter-supplied ts. A device with a

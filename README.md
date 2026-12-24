@@ -77,7 +77,7 @@ Events are stored in SQLite (`node:sqlite`):
 - Configurable retention.
 - Indexed queries and aggregation.
 - WAL mode for concurrent readers during dashboard queries.
-- CSV and OCSF exports.
+- CSV and OCSF-style exports (see below).
 
 ### 3. Security dashboard
 
@@ -98,7 +98,8 @@ never the employee-facing ingest token.
 
 Device inventory and governance decisions are **API-only in this version** —
 manage them with the documented endpoints until the dashboard grows panels
-for them.
+for them. The dashboard currently provides useful event analytics, but it is
+not yet a complete fleet-management or security operations console.
 
 ### 4. Device enrollment and management
 
@@ -129,7 +130,7 @@ record is never rewritten by expiry).
 These endpoints provide a basic governance record, not a complete enterprise
 approval workflow or authenticated multi-user administration system.
 
-### 6. SIEM integration and OCSF export
+### 6. SIEM integration and OCSF-style export
 
 The collector exposes an OCSF-style findings export, mapping incoming events
 into OCSF Data Security Finding records against the **pinned OCSF 1.6.0
@@ -417,7 +418,9 @@ is normative versus reference-only, and the versioning rules.
 ## OCSF mapping
 
 `GET /api/ocsf` maps each event to an OCSF **Data Security Finding** against
-the pinned 1.6.0 schema. Important mapping choices:
+the pinned 1.6.0 schema. This is a practical integration export, not a claim
+of certified OCSF producer conformance or a drop-in replacement for a native
+OCSF producer. Important mapping choices:
 
 - Each stored event becomes one new, immutable finding (`activity_id: 1`,
   "Create") — the agent reports enforcement decisions, it does not update or
@@ -516,11 +519,9 @@ enforcement action, identifier class counts, device identifier,
 administrator-assigned subject information, and submission size and scan
 metadata.
 
-Prompt text, document contents, extracted OCR text and detected identifier
-values are **not part of the event contract**. The implementation validates
-known fields rather than storing arbitrary submitted properties: the event
-schema has no field for prompt or file content, and the collector would
-reject one that appeared.
+Unknown fields are discarded during validation. Prompt text, document
+contents, OCR text and detected identifier values are **not part of the
+accepted event schema** and are never persisted.
 
 ### Deployment recommendations
 
